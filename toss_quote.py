@@ -5,18 +5,22 @@ toss_quote.py - 토스 실시간 현재가 (bf_live.py 돌파 확인용, toss_ap
   GET /api/v1/prices?symbols={SYMBOL}  (헤더: Authorization)  ->  result[0].lastPrice
   키: 환경변수 TOSS_CLIENT_ID / TOSS_CLIENT_SECRET, 없으면 서버 bot.env (TOSS_ENV_FILE) 에서 그 두 줄만 읽음
   토스는 등록된 서버 고정 IP 에서만 응답 -> PC 에서는 키가 없어 꺼짐 (bf_live 는 야후 1분봉으로 대신 확인)
+  토큰: toss/toss_token.py 로 bot.py·monitor.py 와 같은 토큰을 씀 (각자 발급하면 서로 401 token-revoked, 11/30)
 """
 import gzip
 import json
 import os
+import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "toss"))
+import toss_token  # noqa: E402
+
 BASE = "https://openapi.tossinvest.com"
 ENV_FILE = os.environ.get("TOSS_ENV_FILE", "/home/ubuntu/bot.env")
-TOKEN_MAX_AGE = 600          # 토큰 10분마다 새로 (문서에 유효시간이 없어 짧게), 401 이면 바로 새로
 TIMEOUT = 4
 
 
@@ -47,9 +51,9 @@ def _json(resp):
 
 
 class TossQuote:
-    def __init__(self):
+    def __init__(self, token_cache=None):
         self._cid, self._sec = _keys()
-        self._token, self._t_token = None, 0.0
+        self.token_cache = token_cache                # None = toss_token 기본 파일 (~/.toss_token.json)
         self.pause_until = 0.0                        # 요청 제한(429) 등으로 잠시 쉬는 중이면 그 시각까지 야후 사용
 
     @property
@@ -59,27 +63,30 @@ class TossQuote:
     def available(self):
         return self.enabled and time.time() >= self.pause_until
 
-    def _get_token(self, force=False):
-        if force or not self._token or time.time() - self._t_token > TOKEN_MAX_AGE:
-            data = urllib.parse.urlencode({"grant_type": "client_credentials", "client_id": self._cid,
-                                           "client_secret": self._sec}).encode()
-            req = urllib.request.Request(f"{BASE}/oauth2/token", data=data, method="POST")
-            req.add_header("Content-Type", "application/x-www-form-urlencoded")
-            with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
-                self._token = _json(r)["access_token"]
-            self._t_token = time.time()
-        return self._token
+    def _issue(self):
+        data = urllib.parse.urlencode({"grant_type": "client_credentials", "client_id": self._cid,
+                                       "client_secret": self._sec}).encode()
+        req = urllib.request.Request(f"{BASE}/oauth2/token", data=data, method="POST")
+        req.add_header("Content-Type", "application/x-www-form-urlencoded")
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            return _json(r)["access_token"]
+
+    def _get_token(self, bad=None):
+        """매번 공유 파일의 토큰 (다른 프로그램이 새로 받았으면 바로 그걸 씀). bad = 401 난 토큰"""
+        return toss_token.get(self._issue, bad=bad, path=self.token_cache)
 
     def price(self, symbol):
         """토스 현재가 (float). 실패하면 예외 (키·토큰 내용은 메시지에 넣지 않음)"""
+        tok = None
         for attempt in (0, 1):
+            tok = self._get_token(bad=tok if attempt else None)
             req = urllib.request.Request(f"{BASE}/api/v1/prices?symbols={urllib.parse.quote(symbol)}")
-            req.add_header("Authorization", f"Bearer {self._get_token(force=attempt == 1)}")
+            req.add_header("Authorization", f"Bearer {tok}")
             try:
                 with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
                     return float(_json(r)["result"][0]["lastPrice"])
             except urllib.error.HTTPError as e:
-                if e.code == 401 and attempt == 0:    # 토큰 만료 -> 새로 받아 한 번 더
+                if e.code == 401 and attempt == 0:    # 토큰 무효 -> 공유 파일의 더 새 토큰 또는 새로 발급해 한 번 더
                     continue
                 if e.code == 429:
                     self.pause_until = time.time() + 30

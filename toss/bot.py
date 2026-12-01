@@ -36,6 +36,7 @@ from zoneinfo import ZoneInfo
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import store                                        # 포지션 저장소 (SSM /scanner/positions 또는 서버 파일) - monitor.py 와 공용
+import toss_token                                   # 토스 토큰 공유 (monitor.py · bf_live 와 서로 끊지 않게)
 from store import clear_symbol, load_positions, positions_lock, save_positions
 
 TOSS_CLIENT_ID     = os.environ["TOSS_CLIENT_ID"]
@@ -139,7 +140,7 @@ def _json(resp):
     return json.loads(data) if data else {}
 
 
-def toss_get_token():
+def _issue_token():
     data = urllib.parse.urlencode({"grant_type": "client_credentials", "client_id": TOSS_CLIENT_ID,
                                    "client_secret": TOSS_CLIENT_SECRET}).encode()
     req = urllib.request.Request(f"{TOSS_BASE}/oauth2/token", data=data, method="POST")
@@ -148,21 +149,35 @@ def toss_get_token():
         return _json(r)["access_token"]
 
 
+def toss_get_token(bad=None):
+    """공유 토큰 (toss_token.py): 파일의 토큰을 같이 씀. bad = 401 난 토큰 -> 더 새 것 또는 새로 발급"""
+    return toss_token.get(_issue_token, bad=bad)
+
+
+def _call(method, path, token, account_seq=None):
+    """토스 요청. 401(다른 프로그램이 새 토큰 발급)이면 공유 토큰으로 바꿔 한 번 더"""
+    tok = token
+    for attempt in (0, 1):
+        req = urllib.request.Request(f"{TOSS_BASE}{path}", method=method)
+        req.add_header("Authorization", f"Bearer {tok}")
+        if account_seq is not None:
+            req.add_header("X-Tossinvest-Account", str(account_seq))
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return _json(r)
+        except urllib.error.HTTPError as e:
+            if e.code == 401 and attempt == 0:
+                tok = toss_get_token(bad=tok)
+                continue
+            raise
+
+
 def toss_get(path, token, account_seq=None):
-    req = urllib.request.Request(f"{TOSS_BASE}{path}")
-    req.add_header("Authorization", f"Bearer {token}")
-    if account_seq is not None:
-        req.add_header("X-Tossinvest-Account", str(account_seq))
-    with urllib.request.urlopen(req, timeout=10) as r:
-        return _json(r)
+    return _call("GET", path, token, account_seq)
 
 
 def toss_delete(path, token, account_seq):
-    req = urllib.request.Request(f"{TOSS_BASE}{path}", method="DELETE")
-    req.add_header("Authorization", f"Bearer {token}")
-    req.add_header("X-Tossinvest-Account", str(account_seq))
-    with urllib.request.urlopen(req, timeout=10) as r:
-        return _json(r)
+    return _call("DELETE", path, token, account_seq)
 
 
 def get_account_seq(token):

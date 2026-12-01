@@ -48,6 +48,7 @@ except ImportError:
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import store
+import toss_token                                     # 토스 토큰 공유 (bot.py · bf_live 와 서로 끊지 않게)
 from store import clear_symbol, load_positions, update_position
 
 TELEGRAM_TOKEN     = os.environ["TELEGRAM_TOKEN"]
@@ -210,7 +211,7 @@ def _read_error(e):
         return "", body[:200]
 
 
-def toss_get_token():
+def _issue_token():
     data = urllib.parse.urlencode({"grant_type": "client_credentials", "client_id": TOSS_CLIENT_ID,
                                    "client_secret": TOSS_CLIENT_SECRET}).encode()
     req = urllib.request.Request(f"{TOSS_BASE}/oauth2/token", data=data, method="POST")
@@ -219,22 +220,43 @@ def toss_get_token():
         return _json(r)["access_token"]
 
 
+_TOK = {"cur": None}                                  # 이번 실행에서 마지막으로 받은 공유 토큰
+
+
+def toss_get_token(bad=None):
+    """공유 토큰 (toss_token.py): 파일의 토큰을 같이 씀. bad = 401 난 토큰 -> 더 새 것 또는 새로 발급"""
+    _TOK["cur"] = toss_token.get(_issue_token, bad=bad)
+    return _TOK["cur"]
+
+
+def _call(method, path, token, account_seq=None, payload=None, timeout=10):
+    """토스 요청. 401(토큰 무효: 다른 프로그램이 새로 발급)이면 공유 토큰으로 바꿔 한 번 더.
+    401 은 처리 전에 거절된 것이라 주문(POST)도 다시 보내도 중복되지 않음"""
+    tok = _TOK["cur"] or token
+    for attempt in (0, 1):
+        data = json.dumps(payload).encode() if payload is not None else None
+        req = urllib.request.Request(f"{TOSS_BASE}{path}", data=data, method=method)
+        req.add_header("Authorization", f"Bearer {tok}")
+        if payload is not None:
+            req.add_header("Content-Type", "application/json")
+        if account_seq is not None:
+            req.add_header("X-Tossinvest-Account", str(account_seq))
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return _json(r)
+        except urllib.error.HTTPError as e:
+            if e.code == 401 and attempt == 0:
+                tok = toss_get_token(bad=tok)
+                continue
+            raise
+
+
 def toss_get(path, token, account_seq=None):
-    req = urllib.request.Request(f"{TOSS_BASE}{path}")
-    req.add_header("Authorization", f"Bearer {token}")
-    if account_seq is not None:
-        req.add_header("X-Tossinvest-Account", str(account_seq))
-    with urllib.request.urlopen(req, timeout=10) as r:
-        return _json(r)
+    return _call("GET", path, token, account_seq)
 
 
 def toss_post(path, token, account_seq, payload):
-    req = urllib.request.Request(f"{TOSS_BASE}{path}", data=json.dumps(payload).encode(), method="POST")
-    req.add_header("Authorization", f"Bearer {token}")
-    req.add_header("Content-Type", "application/json")
-    req.add_header("X-Tossinvest-Account", str(account_seq))
-    with urllib.request.urlopen(req, timeout=15) as r:
-        return _json(r)
+    return _call("POST", path, token, account_seq, payload, timeout=15)
 
 
 def get_account_seq(token):
@@ -264,11 +286,7 @@ def get_holding(token, account_seq, symbol):
 
 
 def toss_delete(path, token, account_seq):
-    req = urllib.request.Request(f"{TOSS_BASE}{path}", method="DELETE")
-    req.add_header("Authorization", f"Bearer {token}")
-    req.add_header("X-Tossinvest-Account", str(account_seq))
-    with urllib.request.urlopen(req, timeout=10) as r:
-        return _json(r)
+    return _call("DELETE", path, token, account_seq)
 
 
 def place_market_buy(token, account_seq, symbol, quantity):
