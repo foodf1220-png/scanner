@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """연구판 모의(bf_research) 시험 (python test_research.py) - 가짜 시세·가짜 시각, 텔레그램 대신 목록에 저장
-설정: bf_config.json research = 4버전 (① 전체 ② 가격 ③ 과열 제외 ④ 시장 상승), 모두 +3/-4, $0.5~20, 재진입 포함"""
+설정: bf_config.json research = 3버전 (① 전체 ② 과열 제외 ③ 시장 상승), 모두 전 가격대 $0.5~20, +3/-4, 재진입 포함"""
 import json
 import os
 import shutil
@@ -61,17 +61,18 @@ class Base(unittest.TestCase):
 
 
 class Setup(unittest.TestCase):
-    def test_config_four_variants(self):
+    def test_config_three_variants_all_prices(self):
         v = CFG["research"]["variants"]
         self.assertEqual([(x["id"], x["name"], x["tp_pct"], x["sl_pct"]) for x in v],
-                         [("①", "전체", 3.0, 4.0), ("②", "가격", 3.0, 4.0), ("③", "과열 제외", 3.0, 4.0), ("④", "시장 상승", 3.0, 4.0)])
+                         [("①", "전체", 3.0, 4.0), ("②", "과열 제외", 3.0, 4.0), ("③", "시장 상승", 3.0, 4.0)])
+        self.assertFalse(any((x.get("filter") or {}).get("price_ranges") for x in v))
         self.assertEqual(CFG["research"]["price_ranges"], [[0.5, 20.0]])
 
 
 class Filters(Base):
     def test_all_variants_buy_good_signal(self):
         self.sig("KYNB", 2.00, "10:00", chg=20, qqq=0.3)
-        self.assertEqual(self.held(), ["①", "②", "③", "④"])
+        self.assertEqual(self.held(), ["①", "②", "③"])
 
     def test_alert_shows_reasons_and_features(self):
         self.sig("MIDP", 5.00, "10:12", strategy="BF_RESEARCH", chg=55, qqq=-0.2, dollar_m=3.2)
@@ -79,29 +80,29 @@ class Filters(Base):
         self.assertTrue(m.startswith("🧪 연구 신호 · MIDP $5.00 (토스) · 오늘 1번째 · 실전 범위 밖"))
         self.assertIn("상승률 +55% · 뉴욕 10:12 · QQQ -0.20% · 거래대금 $3.2M", m)
         self.assertIn("① 전체  매수 $5.00 → 익절 $5.16 / 손절 $4.80", m)   # $5~10 슬리피지 0.1% -> $5.005
-        self.assertIn("② 가격  - 가격대 밖 ($5.00)", m)
-        self.assertIn("③ 과열 제외  - 상승률 +55% (15~40%만)", m)
-        self.assertIn("④ 시장 상승  - QQQ -0.20% (하락)", m)
+        self.assertNotIn("가격대 밖", m)
+        self.assertIn("② 과열 제외  - 상승률 +55% (15~40%만)", m)
+        self.assertIn("③ 시장 상승  - QQQ -0.20% (하락)", m)
         self.assertTrue(m.splitlines()[-1].startswith("📊 전체 누적: 아직 끝난 거래 없음"))
         self.assertEqual(self.held(), ["①"])
 
     def test_time_filter(self):
         self.sig("LATE", 2.00, "13:00", chg=20, qqq=0.3)
-        self.assertIn("③ 과열 제외  - 시간 밖 (뉴욕 13:00, 09:30~12:30만)", self.sent[-1])
-        self.assertEqual(self.held(), ["①", "②", "④"])
+        self.assertIn("② 과열 제외  - 시간 밖 (뉴욕 13:00, 09:30~12:30만)", self.sent[-1])
+        self.assertEqual(self.held(), ["①", "③"])
 
     def test_qqq_unknown_skips_market_variant(self):
         self.sig("NOQ", 2.00, "10:00", qqq=None)
-        self.assertIn("④ 시장 상승  - QQQ 확인 불가", self.sent[-1])
-        self.assertNotIn("④", self.held())
+        self.assertIn("③ 시장 상승  - QQQ 확인 불가", self.sent[-1])
+        self.assertNotIn("③", self.held())
 
     def test_chg_edges_inclusive(self):
         self.sig("E15", 2.00, "10:00", chg=15.0)
         self.sig("E40", 2.00, "10:01", chg=40.0)
         self.sig("E41", 2.00, "10:02", chg=40.5)
-        self.assertIn("③", self.held("E15"))
-        self.assertIn("③", self.held("E40"))
-        self.assertNotIn("③", self.held("E41"))
+        self.assertIn("②", self.held("E15"))
+        self.assertIn("②", self.held("E40"))
+        self.assertNotIn("②", self.held("E41"))
 
     def test_signals_file_records_features_and_decisions(self):
         self.sig("MIDP", 5.00, "10:12", strategy="BF_RESEARCH", chg=55, qqq=-0.2)
@@ -109,7 +110,7 @@ class Filters(Base):
         self.assertEqual((s["tk"], s["price"], s["chg"], s["qqq"], s["et"], s["live"], s["nth"]),
                          ("MIDP", 5.0, 55.0, -0.2, "10:12", False, 1))
         self.assertEqual(s["decide"]["①"], "매수")
-        self.assertTrue(s["decide"]["②"].startswith("가격대 밖"))
+        self.assertTrue(s["decide"]["②"].startswith("상승률 +55%"))
 
 
 class Flow(Base):
@@ -125,7 +126,7 @@ class Flow(Base):
         self.px["KYNB"] = 2.07
         self.tick("10:05")
         t = self.lines("tr.jsonl")
-        self.assertEqual(sorted((x["v"], x["why"]) for x in t), [("①", "tp"), ("②", "tp"), ("③", "tp"), ("④", "tp")])
+        self.assertEqual(sorted((x["v"], x["why"]) for x in t), [("①", "tp"), ("②", "tp"), ("③", "tp")])
         X = 2.06 * (1 - 0.002)
         self.assertAlmostEqual(t[0]["ret"], round(((X * 0.999) / (2.004 * 1.001) - 1) * 100, 3), places=3)
         self.assertEqual(t[0]["feat"]["chg"], 20.0)
@@ -134,17 +135,17 @@ class Flow(Base):
     def test_reentry_after_exit_and_not_while_holding(self):
         self.sig("KYNB", 2.00, "10:00")
         n = len(self.sent)
-        self.sig("KYNB", 2.02, "10:03")                                # 4버전 모두 보유 중 -> 안 삼, 알림 없음
+        self.sig("KYNB", 2.02, "10:03")                                # 3버전 모두 보유 중 -> 안 삼, 알림 없음
         self.assertEqual(len(self.sent), n)
         self.px["KYNB"] = 2.07
         self.tick("10:05")
         self.sig("KYNB", 2.10, "10:20")
         m = self.sent[-1]
         self.assertIn("오늘 3번째 (재진입)", m)
-        self.assertEqual(self.held(), ["①", "②", "③", "④"])
+        self.assertEqual(self.held(), ["①", "②", "③"])
         r = [x for x in self.lines("tr.jsonl") if x["v"] == "①"][0]["ret"]
         self.assertIn(f"① 전체  수익률 {r:+.2f}% · 승률 100% (1승 0패)", m)
-        self.assertTrue(m.splitlines()[-1].startswith("④ 시장 상승  수익률"))
+        self.assertTrue(m.splitlines()[-1].startswith("③ 시장 상승  수익률"))
 
     def test_stop_and_time_exit(self):
         self.sig("AAA", 3.00, "10:00")
@@ -154,9 +155,9 @@ class Flow(Base):
         self.sig("BBB", 12.0, "11:00")
         self.px["BBB"] = 12.05
         self.tick("11:30")
-        self.assertEqual(len(self.R.open), 4)
+        self.assertEqual(len(self.R.open), 3)
         self.tick("12:00")
-        self.assertEqual(sum(x["why"] == "time" for x in self.lines("tr.jsonl")), 4)
+        self.assertEqual(sum(x["why"] == "time" for x in self.lines("tr.jsonl")), 3)
 
     def test_day_end_summary(self):
         self.sig("KYNB", 2.00, "10:00")
@@ -169,15 +170,14 @@ class Flow(Base):
         self.assertTrue(s.startswith("🧪 연구판 모의 결과 · 2026-11-30"))
         self.assertIn("신호 3건 (실전 범위 1 · 범위 밖 2)", s)
         self.assertIn("① 전체 (+3/-4)\n   오늘 3건 1승 2패", s)
-        self.assertIn("② 가격 (+3/-4)\n   오늘 1건 1승 0패", s)
-        self.assertIn("가격대별 누적 (① 전체)", s)
-        self.assertIn("$1 미만  1건 승률 0%", s)
+        self.assertIn("② 과열 제외 (+3/-4)\n   오늘 2건 1승 1패", s)
+        self.assertNotIn("가격대별", s)
 
     def test_restart_restores_open_positions(self):
         self.sig("KYNB", 2.00, "10:00")
         R2 = self.make()
         R2.start_day(D)
-        self.assertEqual(len(R2.open), 4)
+        self.assertEqual(len(R2.open), 3)
         self.assertEqual(R2.open[0]["feat"]["chg"], 20.0)
         R3 = self.make()
         R3.start_day("2026-12-01")
@@ -186,7 +186,7 @@ class Flow(Base):
     def test_missing_price_keeps_position(self):
         self.sig("KYNB", 2.00, "10:00")
         self.tick("10:05")
-        self.assertEqual(len(self.R.open), 4)
+        self.assertEqual(len(self.R.open), 3)
 
 
 class FakeToss:
@@ -239,8 +239,8 @@ class LiveHook(unittest.TestCase):
         self.assertEqual((q["LIVE"]["strategy"], q["TEN"]["strategy"], q["OUT"]["strategy"]), ("BF", "BF", "BF_RESEARCH"))
         self.assertNotIn("CHASE", q)
         held = lambda tk: sorted(p["v"] for p in bot.research.open if p["tk"] == tk)
-        self.assertEqual(held("LIVE"), ["①", "②", "③", "④"])
-        self.assertEqual(held("OUT"), ["①", "③", "④"])                # $5 는 ② 가격 필터 밖
+        self.assertEqual(held("LIVE"), ["①", "②", "③"])
+        self.assertEqual(held("OUT"), ["①", "②", "③"])                # 가격으로 나누지 않음 ($5 도 삼)
 
     def test_features_passed_to_research_not_to_live_queue(self):
         self.bot.emit("KYNB", self.R(2.0, "k"), 2.005, at("10:00:30"), src="토스", W=W)

@@ -20,7 +20,7 @@
     "force_exit_kst / max_hold_min": "사용자 지정: 한국 02:30 전량 청산 (신규 매수는 그 20분 전까지), 진입 후 60분 지나면 청산. 실전 주문은 서버 bot.env 의 FORCE_EXIT_KST / MAX_HOLD_MIN",
     "fee_pct / slippage_tiers / participation_pct": "수수료 매수·매도 각 0.25%, 슬리피지 가격대별, 1분 거래량 10% 까지만 체결",
     "train_frac": "백테스트 학습 구간 비율 (날짜순 앞 60%). 나머지는 검증 구간 - 검증 구간으로는 조건을 고르지 않음",
-    "research": "연구판 모의 (bf_research.py, 주문 없음): 돌파 신호를 price_ranges 전 구간($0.5~20, 실전 범위 밖 포함)에서 가상 매매 -> 🧪 모의매매 텔레그램. 2026-12-01 부터 4버전 동시 (모두 익절 +3 / 손절 -4, 재진입 포함, 가상 보유 중이면 안 삼): ① 전체 (비교 기준) ② 가격 $1~3·$10~20 ③ 과열 제외 = 당일 상승률 15~40% + 뉴욕 09:30~12:30 ④ 시장 상승 = QQQ 장 초반(10:00 전 시가 대비 지금, 이후 첫 30분) 상승일. 필터는 11/28 23일 표본에서 본 가설 -> 앞으로 쌓이는 날로만 판정. 신호 특징은 state/research_signals.jsonl·research_trades.jsonl 에 기록 (메타 라벨링 재료)"
+    "research": "연구판 모의 (bf_research.py, 주문 없음): 돌파 신호를 price_ranges 전 구간($0.5~20, 실전 범위 밖 포함)에서 가상 매매 -> 🧪 모의매매 텔레그램. 2026-12-01 부터 3버전 동시, 모두 전 가격대 (가격으로 나누지 않음 - 사용자 지정), 익절 +3 / 손절 -4, 재진입 포함, 가상 보유 중이면 안 삼: ① 전체 (비교 기준) ② 과열 제외 = 당일 상승률 15~40% + 뉴욕 09:30~12:30 ③ 시장 상승 = QQQ 장 초반(10:00 전 시가 대비 지금, 이후 첫 30분) 상승일. (filter.price_ranges 로 가격 필터도 가능) 필터는 11/28 23일 표본에서 본 가설 -> 앞으로 쌓이는 날로만 판정. 신호 특징은 state/research_signals.jsonl·research_trades.jsonl 에 기록 (메타 라벨링 재료)"
   },
   "trading_mode": "paper",
   "live_trading_enabled": false,
@@ -75,9 +75,8 @@
     "price_ranges": [[0.5, 20.0]],
     "variants": [
       {"id": "①", "name": "전체", "tp_pct": 3.0, "sl_pct": 4.0, "filter": {}},
-      {"id": "②", "name": "가격", "tp_pct": 3.0, "sl_pct": 4.0, "filter": {"price_ranges": [[1.0, 3.0], [10.0, 20.0]]}},
-      {"id": "③", "name": "과열 제외", "tp_pct": 3.0, "sl_pct": 4.0, "filter": {"chg_min": 15.0, "chg_max": 40.0, "et_start": "09:30", "et_end": "12:30"}},
-      {"id": "④", "name": "시장 상승", "tp_pct": 3.0, "sl_pct": 4.0, "filter": {"qqq_up": true}}
+      {"id": "②", "name": "과열 제외", "tp_pct": 3.0, "sl_pct": 4.0, "filter": {"chg_min": 15.0, "chg_max": 40.0, "et_start": "09:30", "et_end": "12:30"}},
+      {"id": "③", "name": "시장 상승", "tp_pct": 3.0, "sl_pct": 4.0, "filter": {"qqq_up": true}}
     ]
   }
 }

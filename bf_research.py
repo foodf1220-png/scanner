@@ -36,7 +36,6 @@ TRADES_FILE = os.path.join(FC.STATE_DIR, "research_trades.jsonl")
 SIGNALS_FILE = os.path.join(FC.STATE_DIR, "research_signals.jsonl")
 ALERT_FILE = os.path.join(FC.HERE, "알림설정.json")
 WHY_KO = {"tp": "익절", "sl": "손절", "time": "시간 청산", "flat": "장 마감 청산"}
-PRICE_BUCKETS = [(0, 1, "$1 미만"), (1, 3, "$1~3"), (3, 10, "$3~10"), (10, 20, "$10~20"), (20, 1e9, "$20 이상")]
 FEATURE_KEYS = ("price", "live", "nth", "et", "mins", "chg", "rvol", "qqq", "dollar_m", "vwap_ext", "pole_pct", "retr", "pb_bars")
 
 
@@ -53,10 +52,6 @@ def paper_telegram_conf():
 
 def money(x):
     return FC.money(x)
-
-
-def bucket(px):
-    return next(name for a, b, name in PRICE_BUCKETS if a <= px < b)
 
 
 def features(rec, nth):
@@ -335,13 +330,5 @@ class Research:
                 lines.append(f"{self.label(v)} (+{v['tp_pct']:g}/-{v['sl_pct']:g})")
             lines.append(f"   오늘 {self.stat(t)}")
             lines.append(f"   누적 {len(days)}일 {self.stat(a)}")
-        base = [r for r in hist if r["v"] == self.variants[0]["id"]]
-        if base:
-            lines += ["", f"가격대별 누적 ({self.label(self.variants[0])})"]
-            for _, _, name in PRICE_BUCKETS:
-                g = [r for r in base if bucket(r["px"]) == name]
-                if g:
-                    lines.append(f"  {name}  {len(g)}건 승률 {sum(r['ret'] > 0 for r in g) / len(g) * 100:.0f}% "
-                                 f"합계 {sum(r['ret'] for r in g):+.2f}%")
         lines += ["", f"(가상 매매 · 수수료 {self.fee * 100:g}%·슬리피지 반영 · 실제 주문 없음)"]
         self.send("\n".join(lines))
