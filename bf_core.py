@@ -46,6 +46,7 @@ BF_DEFAULTS = {
     "position_pct": 30.0, "max_positions": 3, "max_total_pct": 90.0, "min_cash_pct": 10.0,
     "account_target_pct": 4.0, "account_stop_pct": 4.0, "account_lock": True,
     "buy_start_et": "09:31", "buy_end_et": "15:30", "flatten_before_close_min": 10,
+    "buy_start_kst": None, "buy_end_kst": None,        # FL 기본값(23:30~02:30)이 섞이지 않게. bf_config 에 쓰면 그 한국 시각 사용
     "fee_pct": 0.25, "slippage_tiers": [[1.0, 0.5], [5.0, 0.2], [10.0, 0.1], [None, 0.05]], "participation_pct": 10.0,
     "train_frac": 0.6,
 }
@@ -93,8 +94,8 @@ def derive(cfg, tp=None, sl=None, lock=None):
     """fl_core.Account 용 키: 고정 % 손익절, 조기청산·손절폭 필터·위험 한도 없음 (요청서 비중 규칙만)"""
     c = copy.deepcopy(cfg)
     c.update(exit_style="fixed", fixed_tp_pct=cfg["tp_pct"] if tp is None else tp,
-             fixed_sl_pct=cfg["sl_pct"] if sl is None else sl, risk_limit_pct=1e9, buy_start_kst=None,
-             buy_end_kst=None, no_reentry=not cfg.get("allow_reentry", False), ema_len=9, vol_avg_bars=20, min_order_usd=1.0, structure="pullback")
+             fixed_sl_pct=cfg["sl_pct"] if sl is None else sl, risk_limit_pct=1e9, buy_start_kst=cfg.get("buy_start_kst"),
+             buy_end_kst=cfg.get("buy_end_kst"), no_reentry=not cfg.get("allow_reentry", False), ema_len=9, vol_avg_bars=20, min_order_usd=1.0, structure="pullback")
     if lock is not None:
         c["account_lock"] = lock
     c["early_exits"] = {k: False for k in FC.DEFAULTS["early_exits"]}
