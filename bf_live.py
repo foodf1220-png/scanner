@@ -76,6 +76,7 @@ class BFLive:
         self.research = Research(cfg, self.log, dry=check) if (cfg.get("research") or {}).get("enabled") else None
         self.rsch = self.research.ranges if self.research else []     # 연구판 모의만 보는 진입가 범위 (실전 밖 포함)
         self.loop_n = 0
+        self._qqq = None                                               # (받은 시각, QQQ 정규장 1분봉) - 연구판 시장 필터
 
     @staticmethod
     def rng_text(rs):
@@ -208,6 +209,7 @@ class BFLive:
             if not any(a * 0.99 <= trig < b for a, b in self.ranges + self.paper + self.rsch):
                 continue
             ready[tk] = dict(P, key=key, ema=float(F["ema"].iat[-1]), vwap=float(F["vwap"].iat[-1]),
+                             dollar=float((done["Close"] * done["Volume"]).sum()),
                              chg=float(F["chg"].iat[-1]), rvol=float(F["rvol"].iat[-1]) if F["rvol"].iat[-1] == F["rvol"].iat[-1] else None,
                              t_start=iso(F.index[P["si"]]))
         if set(ready) != set(self.ready):
@@ -245,9 +247,28 @@ class BFLive:
             if why:
                 self.log(f"{tk} 돌파 탈락: {why}")
                 continue
-            self.emit(tk, R, p, now, paper=paper, src=src, research=rs)
+            self.emit(tk, R, p, now, paper=paper, src=src, research=rs, W=W)
 
-    def emit(self, tk, R, p, now, paper=False, src="", research=False):
+    def qqq_ret(self, now, W):
+        """나스닥(QQQ) 장 초반 흐름 %: 뉴욕 10:00 전이면 시가 대비 지금, 이후면 첫 30분 (시가 -> 09:59 봉 종가).
+        야후 1분봉을 1분에 한 번만 받음. 못 받으면 None"""
+        if self._qqq is None or time.time() - self._qqq[0] > 60:
+            try:
+                bars = regular_1m(_pb().download(["QQQ"], period="1d", interval="1m", prepost=False).get("QQQ"), W)
+            except Exception as e:
+                self.log(f"[연구] QQQ 1분봉 실패: {type(e).__name__}")
+                bars = None
+            self._qqq = (time.time(), bars)
+        bars = self._qqq[1]
+        if bars is None or bars.empty or bars.index[0] != W["open"]:
+            return None
+        o = float(bars["Open"].iat[0])
+        cut = W["open"] + pd.Timedelta(minutes=30)
+        first = bars[bars.index < cut]
+        c = float(first["Close"].iat[-1]) if now >= cut and len(first) else float(bars["Close"].iat[-1])
+        return round((c / o - 1) * 100, 3)
+
+    def emit(self, tk, R, p, now, paper=False, src="", research=False, W=None):
         strat = "BF_PAPER" if paper else "BF_RESEARCH" if research else "BF"     # BF 만 실전 주문 (bot.py ACCEPT_STRATEGY)
         rec = dict(strategy=strat, tk=tk, px_src=src, name=(self.cands.get(tk) or {}).get("name", ""), mode="BF",
                    t=iso(now.floor("min")), t_sig=iso(now), t_detect=iso(now), px=round(p, 6), L=float(R["pb_low"]),
@@ -267,7 +288,12 @@ class BFLive:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         if self.research and not paper:                            # 연구판 가상 매매 (실전 신호 기록 뒤, 실패해도 실전과 무관)
             try:
-                self.research.on_signal(rec, now)
+                W = W or day_windows(now.date(), self.c)
+                feat = dict(rec, mins=round((now - W["open"]).total_seconds() / 60, 1),
+                            dollar_m=round(float(R.get("dollar") or 0) / 1e6, 3) if R.get("dollar") is not None else None,
+                            vwap_ext=round((p / float(R["vwap"]) - 1) * 100, 2) if R.get("vwap") else None,
+                            qqq=self.qqq_ret(now, W))
+                self.research.on_signal(feat, now)
             except Exception as e:
                 self.log(f"[연구] 신호 처리 오류: {type(e).__name__}: {e}")
 
