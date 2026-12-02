@@ -47,6 +47,7 @@ BF_DEFAULTS = {
     "account_target_pct": 4.0, "account_stop_pct": 4.0, "account_lock": True,
     "buy_start_et": "09:31", "buy_end_et": "15:30", "flatten_before_close_min": 10,
     "buy_start_kst": None, "buy_end_kst": None,        # FL 기본값(23:30~02:30)이 섞이지 않게. bf_config 에 쓰면 그 한국 시각 사용
+    "pb_min_bars": 1,                                   # 조정봉 최소 개수 (이만큼 쌓여야 돌파를 봄)
     "fee_pct": 0.25, "slippage_tiers": [[1.0, 0.5], [5.0, 0.2], [10.0, 0.1], [None, 0.05]], "participation_pct": 10.0,
     "train_frac": 0.6,
 }
@@ -142,6 +143,7 @@ def detect(F, cfg, W, tk, float_sh, m5, return_state=False):
     st = {"state": "SCANNER", "P": None}
     poles = 0
     pb_max, retr_max = int(cfg["pb_max_bars"]), float(cfg["max_retrace_pct"])
+    pb_min = int(cfg.get("pb_min_bars", 1))                        # 조정봉이 이만큼 쌓여야 매수 대기 (READY)
     tend = F.index + pd.Timedelta(minutes=1)
 
     def cancel(why):
@@ -164,7 +166,7 @@ def detect(F, cfg, W, tk, float_sh, m5, return_state=False):
         reds = [k for k in P["pb"] if c[k] < o[k]]
         P["trigger"] = h[reds[-1]] if reds else h[P["pb"][-1]]
         P["pb_vol"] = float(np.mean(v[P["pb"]]))
-        st["state"] = "READY"
+        st["state"] = "READY" if len(P["pb"]) >= pb_min else "PULLBACK"
 
     def breakout(j, P):
         T = P["trigger"]
@@ -216,6 +218,13 @@ def detect(F, cfg, W, tk, float_sh, m5, return_state=False):
                 else:
                     ev[f"돌파 탈락: {why}"] += 1
                 st["state"], st["P"] = "SCANNER", None
+                continue
+            add_pb(i)
+            continue
+        if st["state"] == "PULLBACK":                              # 최소 조정봉 수 전: 깃대 고점을 넘으면 깃대가 이어짐
+            if h[i] > P["high"]:
+                P.update(high=h[i], hi=i, pb=[], pb_low=np.inf)
+                st["state"] = "TRACKING"
                 continue
             add_pb(i)
             continue
