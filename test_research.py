@@ -208,6 +208,7 @@ class LiveHook(unittest.TestCase):
         self.tmp = tempfile.mkdtemp()
         BL.QUEUE = os.path.join(self.tmp, "q.jsonl")
         self.bot = BL.BFLive(CFG)
+        self.bot.c = dict(self.bot.c, entry_mode="touch")             # 이 시험들은 '넘는 순간 매수' 기준 (종가 확인은 test_bf_live.py)
         self.sent, self.got = [], []
         self.bot.research = Research(CFG, log=lambda m: None, state_file=os.path.join(self.tmp, "st.json"),
                                      trades_file=os.path.join(self.tmp, "tr.jsonl"),

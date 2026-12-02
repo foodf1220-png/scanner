@@ -6,8 +6,9 @@ bf_live.py - Bull Flag V2 실시간 신호 (서버 bf-live.service, 평일 뉴�
   검색기 (2분마다 전 종목): 장중 고가 >= 전일 종가 +10%, $0.5~20, 유통주식수 2,000만 주 미만, RVOL 3배(14거래일 같은 시각)
   1분 완성봉 상태 기계 (bf_core.detect): 깃대 5봉 +5% -> 눌림 1~4봉(되돌림 50%·VWAP 위·눌림 거래량 <= 깃대 60%) -> READY
   돌파 (매수 대기 종목 있으면 2초마다 토스 실시간 현재가, 토스 안 되면 5초마다 야후 1분봉 종가):
-                현재가 > 매수 기준가 (직전 조정 음봉 고가), 기준가 +0.5% 이내, 현재가 > 9EMA > VWAP,
-                진입가 entry_price_ranges (예 $1~3, $10~20), 신규 매수 시간 안, 깃대마다 첫 돌파 1번
+                entry_mode close (2026-12-03~): 1분봉 안에서 매수 기준가(직전 조정 음봉 고가)를 넘고 그 봉이 기준가 위에서
+                  마감하면 다음 봉 첫 가격으로 매수 (기준가 +close_chase_pct 1.5% 이내). touch: 넘는 순간 매수 (+0.5% 이내)
+                현재가 > 9EMA > VWAP, 진입가 entry_price_ranges (예 $1~3, $10~20), 신규 매수 시간 안, 깃대마다 1번
   -> state/fl_signal_queue.jsonl 에 strategy=BF 로 기록 -> 토스 자동매수 봇(bot.py)이 자동 승인
   -> monitor.py 가 즉시 시장가 매수, 손절·익절 조건주문, 60분 지나면·전량 청산 시각에 청산
 [모의] paper_price_ranges (예 $10~20) 돌파는 strategy=BF_PAPER 로만 기록 (bot.py 가 받지 않음 = 주문 없음).
@@ -69,6 +70,7 @@ class BFLive:
         self.toss = TossQuote()
         self.toss_err_t = 0.0
         self.cands, self.ready, self.fired, self.uni = {}, {}, set(), {}
+        self.watch = {}                                                # 종가 확인 모드: 종목 -> 이번 분 돌파 여부·마지막 가격
         self.floats = json.load(open(FLOAT_FILE, encoding="utf-8")) if os.path.exists(FLOAT_FILE) else {}
         self.logf = None
         self.last_min = None
@@ -217,37 +219,79 @@ class BFLive:
         self.ready = ready
 
     def hot(self, now, W):
-        """2초(토스)·5초(야후)마다 READY 종목 현재가 -> 기준가 돌파면 신호 (깃대마다 1번)"""
-        if not self.ready or not (W["buy_start"] <= now <= W["buy_end"]):
+        """2초(토스)·5초(야후)마다 READY 종목 현재가 확인 (깃대마다 1번). entry_mode:
+        touch = 기준가를 넘는 순간 매수 (기준가 +max_chase_pct% 이내)
+        close = 종가 확인 (2026-12-03 사용자 지정): 1분봉 안에서 기준가를 넘고 그 봉이 기준가 위에서 끝나면
+                다음 봉 첫 확인 가격으로 매수 (기준가 +close_chase_pct% 넘게 뛰었으면 포기). 봉이 기준가 아래로 끝나면 가짜 돌파
+                봉 마감 가격 = 그 분의 마지막 확인 가격"""
+        if not (W["buy_start"] <= now <= W["buy_end"]):
+            return
+        close = self.c.get("entry_mode", "touch") == "close"
+        for tk in [tk for tk, w in self.watch.items() if tk not in self.ready and not w["broke"]]:
+            self.watch.pop(tk)                                         # 매수 대기에서 빠졌고 돌파 중도 아님
+        pend = [tk for tk in self.watch if tk not in self.ready] if close else []   # 돌파 봉 마감을 기다리는 종목
+        if not self.ready and not pend:
             return
         self.loop_n += 1
+        Rof = lambda tk: self.ready.get(tk) or self.watch[tk]["R"]
         near_live = lambda R: any(a * 0.99 <= R["trigger"] < b for a, b in self.ranges + self.paper)
-        main = [tk for tk, R in self.ready.items() if near_live(R)]
-        extra = [tk for tk in self.ready if tk not in main]          # 연구판 모의만: 토스 호출을 아끼려고 한 번 걸러 확인
+        tks = list(self.ready) + pend
+        main = [tk for tk in tks if near_live(Rof(tk))]
+        extra = [tk for tk in tks if tk not in main]                   # 연구판 모의만: 토스 호출을 아끼려고 한 번 걸러 확인
         px = self.quote(main + (extra if self.loop_n % 2 == 0 else []), W)
-        cfg = self.c
-        for tk, R in list(self.ready.items()):
+        m = now.floor("min")
+        for tk in tks:
             if tk not in px:
                 continue
             p, src = px[tk]
-            T = R["trigger"]
-            if p <= T:
-                continue
-            self.fired.add(R["key"])
-            self.ready.pop(tk)
-            why = None
-            paper = not self.in_live(p) and any(a <= p < b for a, b in self.paper)
-            rs = not self.in_live(p) and not paper and any(a <= p < b for a, b in self.rsch)
-            if p > T * (1 + cfg["max_chase_pct"] / 100):
-                why = f"기준가 +{cfg['max_chase_pct']:g}% 초과 ({src} ${p:.4g} / 기준가 ${T:.4g}) - 추격 안 함"
-            elif not self.in_live(p) and not paper and not rs:
-                why = f"진입가 ${p:.4g} 가 {self.rng_text(self.ranges)} 밖"
-            elif not (p > R["ema"] > R["vwap"]):
-                why = f"현재가 > 9EMA > VWAP 아님 (현재가 {p:.4g}, EMA {R['ema']:.4g}, VWAP {R['vwap']:.4g})"
-            if why:
-                self.log(f"{tk} 돌파 탈락: {why}")
-                continue
-            self.emit(tk, R, p, now, paper=paper, src=src, research=rs, W=W)
+            R = Rof(tk)
+            if close:
+                self.hot_close(tk, R, p, src, now, m, W)
+            elif p > R["trigger"]:
+                self.fired.add(R["key"])
+                self.ready.pop(tk, None)
+                self.decide(tk, R, p, src, now, W, self.c["max_chase_pct"])
+
+    def hot_close(self, tk, R, p, src, now, m, W):
+        """종가 확인 매수: 분마다 '기준가를 넘었나 / 마지막 가격' 을 모았다가 분이 바뀌면 판정"""
+        T = R["trigger"]
+        w = self.watch.get(tk)
+        if w is None or w["key"] != R["key"]:
+            self.watch[tk] = dict(R=R, key=R["key"], min=m, last=p, broke=p > T)
+            return
+        if m <= w["min"]:
+            w["last"] = p
+            w["broke"] = w["broke"] or p > T
+            return
+        if not w["broke"]:                                             # 지난 봉은 돌파 없음 -> 새 봉 추적
+            w.update(R=R, min=m, last=p, broke=p > T)
+            return
+        self.watch.pop(tk)
+        self.fired.add(w["key"])
+        self.ready.pop(tk, None)
+        T = w["R"]["trigger"]
+        if w["last"] <= T:
+            self.log(f"{tk} 가짜 돌파: 기준가 ${T:.4g} 를 넘었다가 봉 마감 ${w['last']:.4g} (기준가 아래) - 안 삼")
+            return
+        self.decide(tk, w["R"], p, src, now, W, float(self.c.get("close_chase_pct", 1.5)),
+                    extra=dict(entry_mode="close", close_px=round(w["last"], 6)), note=f"종가 확인 ${w['last']:.4g}")
+
+    def decide(self, tk, R, p, src, now, W, chase_pct, extra=None, note=""):
+        """돌파 확정 뒤 공통 확인: 추격 한도, 진입가 범위, 현재가 > 9EMA > VWAP -> 신호"""
+        T = R["trigger"]
+        paper = not self.in_live(p) and any(a <= p < b for a, b in self.paper)
+        rs = not self.in_live(p) and not paper and any(a <= p < b for a, b in self.rsch)
+        why = None
+        if p > T * (1 + chase_pct / 100):
+            why = f"기준가 +{chase_pct:g}% 초과 ({src} ${p:.4g} / 기준가 ${T:.4g}{', ' + note if note else ''}) - 추격 안 함"
+        elif not self.in_live(p) and not paper and not rs:
+            why = f"진입가 ${p:.4g} 가 {self.rng_text(self.ranges)} 밖"
+        elif not (p > R["ema"] > R["vwap"]):
+            why = f"현재가 > 9EMA > VWAP 아님 (현재가 {p:.4g}, EMA {R['ema']:.4g}, VWAP {R['vwap']:.4g})"
+        if why:
+            self.log(f"{tk} 돌파 탈락: {why}")
+            return
+        self.emit(tk, R, p, now, paper=paper, src=src, research=rs, W=W, extra=extra, note=note)
 
     def qqq_ret(self, now, W):
         """나스닥(QQQ) 장 초반 흐름 %: 뉴욕 10:00 전이면 시가 대비 지금, 이후면 첫 30분 (시가 -> 09:59 봉 종가).
@@ -268,7 +312,7 @@ class BFLive:
         c = float(first["Close"].iat[-1]) if now >= cut and len(first) else float(bars["Close"].iat[-1])
         return round((c / o - 1) * 100, 3)
 
-    def emit(self, tk, R, p, now, paper=False, src="", research=False, W=None):
+    def emit(self, tk, R, p, now, paper=False, src="", research=False, W=None, extra=None, note=""):
         strat = "BF_PAPER" if paper else "BF_RESEARCH" if research else "BF"     # BF 만 실전 주문 (bot.py ACCEPT_STRATEGY)
         rec = dict(strategy=strat, tk=tk, px_src=src, name=(self.cands.get(tk) or {}).get("name", ""), mode="BF",
                    t=iso(now.floor("min")), t_sig=iso(now), t_detect=iso(now), px=round(p, 6), L=float(R["pb_low"]),
@@ -277,9 +321,10 @@ class BFLive:
                    rvol=round(R["rvol"], 2) if R.get("rvol") else None, score=None, spread_pct=None, block=None,
                    trigger=float(R["trigger"]), pole_start=float(R["start"]), pole_high=float(R["high"]),
                    pole_pct=round((R["high"] / R["start"] - 1) * 100, 2), retr=round(float(R["retr"]), 1),
-                   pb_bars=len(R["pb"]))
+                   pb_bars=len(R["pb"]), entry_mode=self.c.get("entry_mode", "touch"))
+        rec.update(extra or {})
         tag = '📝 [모의 · 주문 없음] ' if paper else '🧪 [연구 모의 · 주문 없음] ' if research else '🚩 '
-        self.log(f"{tag}{tk} Bull Flag 돌파 신호 {src} ${p:.4g} (기준가 ${R['trigger']:.4g}, "
+        self.log(f"{tag}{tk} Bull Flag 돌파 신호 {src} ${p:.4g} (기준가 ${R['trigger']:.4g}{', ' + note if note else ''}, "
                  f"깃대 +{rec['pole_pct']:.1f}%, 되돌림 {rec['retr']:.0f}%, 눌림 {rec['pb_bars']}봉)")
         if self.check:
             return
@@ -324,7 +369,10 @@ class BFLive:
                 tq = f"실패 → 야후 사용 ({type(e).__name__}: {e})"
         self.log(f"Bull Flag V2 실시간 신호 시작 | 진입 {self.rng_text(self.ranges)}"
                  + (f" (모의 {self.rng_text(self.paper)})" if self.paper else "")
-                 + f" · 익절 +{cfg['tp_pct']:g}% / 손절 -{cfg['sl_pct']:g}% | 신규 {clk(W['buy_start'])}~{clk(W['buy_end'])} | "
+                 + f" · 익절 +{cfg['tp_pct']:g}% / 손절 -{cfg['sl_pct']:g}% | 신규 {clk(W['buy_start'])}~{clk(W['buy_end'])}"
+                 + (f" | 진입 종가 확인 (기준가 +{cfg.get('close_chase_pct', 1.5):g}% 이내)" if cfg.get("entry_mode") == "close"
+                    else f" | 진입 돌파 순간 (기준가 +{cfg['max_chase_pct']:g}% 이내)")
+                 + f" · 조정봉 {cfg.get('pb_min_bars', 1)}~{cfg['pb_max_bars']}개 | "
                  f"돌파 확인 " + (f"토스 실시간 {TOSS_HOT_SEC}초 - {tq}" if self.toss.enabled else f"야후 {HOT_SEC}초 (토스 키 없음)")
                  + f" | 유통주식 캐시 {len(self.floats)}종목"
                  + (" | 연구판 모의 " + self.research.describe() if self.research else ""))
