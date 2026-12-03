@@ -19,7 +19,7 @@
     "buy_start_kst": "신규 매수 시작 한국 시각 (2026-12-01 사용자 지정 22:30). 장 시작 전이면 장 시작부터 (겨울 23:30, 서머타임 22:30). 비우면 buy_start_et",
     "allow_reentry": "같은 날 같은 종목 재진입 허용 (보유 중일 때는 안 삼, 새 깃대 신호만). 실전은 서버 bot.env 의 ALLOW_REENTRY",
     "buy_start_et / buy_end_et / flatten_before_close_min": "신규 매수 뉴욕 09:31~15:30, 장 마감 10분 전 전량 청산",
-    "force_exit_kst / max_hold_min": "사용자 지정: 한국 02:30 전량 청산 (신규 매수는 그 20분 전까지), 진입 후 60분 지나면 청산. 실전 주문은 서버 bot.env 의 FORCE_EXIT_KST / MAX_HOLD_MIN",
+    "force_exit_kst / max_hold_min": "한국 05:30 전량 청산. max_hold_min 0 = 시간 청산 없음 (2026-12-03 사용자 지정: 익절·손절 또는 05:30 까지 보유, 전엔 60분). 23일 계좌 백테스트 (종가 확인 +5/-5): 60분 +21.7% -> 시간 청산 없음 +24.4%, 체결 +0.3% 불리 때 +12.0% -> +17.5%. 실전 주문은 서버 bot.env 의 FORCE_EXIT_KST / MAX_HOLD_MIN",
     "fee_pct / slippage_tiers / participation_pct": "수수료 매수·매도 각 0.25%, 슬리피지 가격대별, 1분 거래량 10% 까지만 체결",
     "train_frac": "백테스트 학습 구간 비율 (날짜순 앞 60%). 나머지는 검증 구간 - 검증 구간으로는 조건을 고르지 않음",
     "research": "연구판 모의 (bf_research.py, 주문 없음): 돌파 신호를 price_ranges 전 구간($0.5~20, 실전 범위 밖 포함)에서 가상 매매 -> 🧪 모의매매 텔레그램. 2026-12-01 부터 3버전 동시, 모두 전 가격대 (가격으로 나누지 않음 - 사용자 지정), 익절 +3 / 손절 -4, 재진입 포함, 가상 보유 중이면 안 삼: ① 전체 (비교 기준) ② 과열 제외 = 당일 상승률 15~40% + 뉴욕 09:30~12:30 ③ 시장 상승 = QQQ 장 초반(10:00 전 시가 대비 지금, 이후 첫 30분) 상승일. (filter.price_ranges 로 가격 필터도 가능) 필터는 11/28 23일 표본에서 본 가설 -> 앞으로 쌓이는 날로만 판정. 신호 특징은 state/research_signals.jsonl·research_trades.jsonl 에 기록 (메타 라벨링 재료)"
@@ -69,7 +69,7 @@
   "buy_end_et": "15:30",
   "flatten_before_close_min": 10,
   "force_exit_kst": "05:30",
-  "max_hold_min": 60,
+  "max_hold_min": 0,
   "fee_pct": 0.25,
   "slippage_tiers": [[1.0, 0.5], [5.0, 0.2], [10.0, 0.1], [null, 0.05]],
   "participation_pct": 10.0,

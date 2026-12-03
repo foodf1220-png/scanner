@@ -147,7 +147,19 @@ class Flow(Base):
         self.assertIn(f"① 전체  수익률 {r:+.2f}% · 승률 100% (1승 0패)", m)
         self.assertTrue(m.splitlines()[-1].startswith("③ 시장 상승  수익률"))
 
+    def test_no_time_exit_when_max_hold_off(self):
+        self.assertEqual(CFG["max_hold_min"], 0)                       # 실전·모의 모두 시간 청산 없음 (12/03~)
+        self.sig("BBB", 12.0, "11:00")
+        self.px["BBB"] = 12.05
+        self.tick("13:30")                                             # 2시간 반 지나도 그대로 보유
+        self.assertEqual(len(self.R.open), 3)
+        self.assertEqual(self.lines("tr.jsonl"), [])
+
     def test_stop_and_time_exit(self):
+        self.R = Research(dict(CFG, max_hold_min=60), log=lambda m: None, state_file=os.path.join(self.tmp, "st2.json"),
+                          trades_file=os.path.join(self.tmp, "tr.jsonl"), signals_file=os.path.join(self.tmp, "sg.jsonl"),
+                          sender=self.sent.append)
+        self.R.start_day(D)
         self.sig("AAA", 3.00, "10:00")
         self.px["AAA"] = 2.87
         self.tick("10:10")
