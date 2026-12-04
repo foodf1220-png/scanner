@@ -62,7 +62,7 @@ class CloseEntry(unittest.TestCase):
     def test_config_is_close_mode(self):
         self.assertEqual((CFG["entry_mode"], CFG["close_chase_pct"], CFG["tp_pct"], CFG["sl_pct"]), ("close", 1.5, 5.0, 5.0))
         self.assertEqual((CFG["pb_min_bars"], CFG["pb_max_bars"]), (1, 5))
-        self.assertEqual(FC.clk(W["buy_end"]), "15:00ET(05:00KST)")
+        self.assertEqual(FC.clk(W["buy_end"]), "14:00ET(04:00KST)")
 
     def test_no_buy_on_touch_waits_for_close(self):
         self.poll("10:00:10", 2.005)                                   # 기준가 위로 -> 아직 안 삼
@@ -107,9 +107,9 @@ class CloseEntry(unittest.TestCase):
         self.assertEqual(len(self.queue()), 1)
 
     def test_no_buy_after_buy_end(self):
-        self.poll("14:59:30", 2.01)
-        self.poll("14:59:58", 2.012)
-        self.poll("15:00:02", 2.02)                                    # 한국 05:00 넘음 -> 안 삼
+        self.poll("13:59:30", 2.01)
+        self.poll("13:59:58", 2.012)
+        self.poll("14:00:02", 2.02)                                    # 한국 04:00 넘음 -> 안 삼
         self.assertEqual(self.queue(), [])
 
     def test_ema_vwap_check_still_applies(self):

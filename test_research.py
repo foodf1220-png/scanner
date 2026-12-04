@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """연구판 모의(bf_research) 시험 (python test_research.py) - 가짜 시세·가짜 시각, 텔레그램 대신 목록에 저장
-설정: bf_config.json research = 4버전 (① 실전 기준 ② 상승률 ③ 02:30까지 ④ 상승률+시간), 모두 +5/-5, 전 가격대 $0.5~20,
+설정: bf_config.json research = 4버전 (① 실전 기준 ② 깃대 12% 미만 ③ 02:30까지 ④ 깃대+시간), 모두 +5/-5, 전 가격대 $0.5~20,
       시간 청산 없음, 재진입 포함"""
 import json
 import os
@@ -43,9 +43,9 @@ class Base(unittest.TestCase):
     def quote(self, tks, W):
         return {tk: (self.px[tk], "토스") for tk in tks if tk in self.px}
 
-    def sig(self, tk, px, hhmm, strategy="BF", chg=20.0, qqq=0.3, dollar_m=1.5):
+    def sig(self, tk, px, hhmm, strategy="BF", chg=20.0, qqq=0.3, dollar_m=1.5, pole=8.0):
         rec = dict(tk=tk, px=px, t=FC.iso(at(hhmm)), px_src="토스", strategy=strategy, chg=chg, qqq=qqq, dollar_m=dollar_m,
-                   rvol=5.0, pole_pct=8.0, retr=30.0, pb_bars=2, vwap_ext=3.0, mins=30.0)
+                   rvol=5.0, pole_pct=pole, retr=30.0, pb_bars=2, vwap_ext=3.0, mins=30.0)
         self.R.on_signal(rec, at(hhmm))
 
     def tick(self, hhmm):
@@ -66,8 +66,9 @@ class Setup(unittest.TestCase):
     def test_config_four_variants_same_as_live_exits(self):
         v = CFG["research"]["variants"]
         self.assertEqual([(x["id"], x["name"], x["tp_pct"], x["sl_pct"]) for x in v],
-                         [("①", "실전 기준", 5.0, 5.0), ("②", "상승률", 5.0, 5.0), ("③", "02:30까지", 5.0, 5.0),
-                          ("④", "상승률+시간", 5.0, 5.0)])
+                         [("①", "실전 기준", 5.0, 5.0), ("②", "깃대 12% 미만", 5.0, 5.0), ("③", "02:30까지", 5.0, 5.0),
+                          ("④", "깃대+시간", 5.0, 5.0)])
+        self.assertEqual((v[1]["filter"], v[3]["filter"]["pole_max_pct"]), ({"pole_max_pct": 12.0}, 12.0))
         self.assertEqual((v[0]["tp_pct"], v[0]["sl_pct"]), (CFG["tp_pct"], CFG["sl_pct"]))      # 실전과 같은 익절·손절
         self.assertEqual(v[0]["filter"], {})
         self.assertFalse(any((x.get("filter") or {}).get("price_ranges") or (x.get("filter") or {}).get("qqq_up") for x in v))
@@ -81,14 +82,14 @@ class Filters(Base):
         self.assertEqual(self.held(), ALL)
 
     def test_alert_shows_reasons_and_features(self):
-        self.sig("MIDP", 5.00, "10:12", strategy="BF_RESEARCH", chg=55, qqq=-0.2, dollar_m=3.2)
+        self.sig("MIDP", 5.00, "10:12", strategy="BF_RESEARCH", chg=55, qqq=-0.2, dollar_m=3.2, pole=15.0)
         m = self.sent[-1]
         self.assertTrue(m.startswith("🧪 연구 신호 · MIDP $5.00 (토스) · 오늘 1번째 · 실전 범위 밖"))
         self.assertIn("상승률 +55% · 뉴욕 10:12 · QQQ -0.20% · 거래대금 $3.2M", m)
         self.assertIn("① 실전 기준  매수 $5.00 → 익절 $5.26 / 손절 $4.75", m)   # $5~10 슬리피지 0.1% -> $5.005
-        self.assertIn("② 상승률  - 상승률 +55% (15~40%만)", m)
+        self.assertIn("② 깃대 12% 미만  - 깃대 +15% (12% 미만만)", m)
         self.assertIn("③ 02:30까지  매수", m)
-        self.assertIn("④ 상승률+시간  - 상승률 +55% (15~40%만)", m)
+        self.assertIn("④ 깃대+시간  - 깃대 +15% (12% 미만만)", m)
         self.assertNotIn("QQQ 확인", m)
         self.assertTrue(m.splitlines()[-1].startswith("📊 전체 누적: 아직 끝난 거래 없음"))
         self.assertEqual(self.held(), ["①", "③"])
@@ -104,21 +105,24 @@ class Filters(Base):
         self.assertEqual(self.held("NOQ"), ALL)
         self.assertEqual(self.held("DNQ"), ALL)
 
-    def test_chg_edges_inclusive(self):
-        self.sig("E15", 2.00, "10:00", chg=15.0)
-        self.sig("E40", 2.00, "10:01", chg=40.0)
-        self.sig("E41", 2.00, "10:02", chg=40.5)
-        self.assertIn("②", self.held("E15"))
-        self.assertIn("②", self.held("E40"))
-        self.assertEqual(self.held("E41"), ["①", "③"])
+    def test_pole_edges(self):
+        self.sig("P11", 2.00, "10:00", pole=11.9)
+        self.sig("P12", 2.00, "10:01", pole=12.0)
+        self.sig("PNA", 2.00, "10:02", pole=None)
+        self.assertEqual(self.held("P11"), ALL)
+        self.assertEqual(self.held("P12"), ["①", "③"])
+        self.assertEqual(self.held("PNA"), ["①", "③"])
+        self.assertIn("② 깃대 12% 미만  - 깃대 확인 불가", self.sent[-1])
+        self.sig("HOT", 2.00, "10:03", chg=90.0)                        # 상승률은 이제 안 봄
+        self.assertEqual(self.held("HOT"), ALL)
 
     def test_signals_file_records_features_and_decisions(self):
-        self.sig("MIDP", 5.00, "10:12", strategy="BF_RESEARCH", chg=55, qqq=-0.2)
+        self.sig("MIDP", 5.00, "10:12", strategy="BF_RESEARCH", chg=55, qqq=-0.2, pole=15.0)
         s = self.lines("sg.jsonl")[0]
         self.assertEqual((s["tk"], s["price"], s["chg"], s["qqq"], s["et"], s["live"], s["nth"]),
                          ("MIDP", 5.0, 55.0, -0.2, "10:12", False, 1))
         self.assertEqual((s["decide"]["①"], s["decide"]["③"]), ("매수", "매수"))
-        self.assertTrue(s["decide"]["②"].startswith("상승률 +55%"))
+        self.assertTrue(s["decide"]["②"].startswith("깃대 +15%"))
 
 
 class Flow(Base):
@@ -160,7 +164,7 @@ class Flow(Base):
         self.assertEqual(self.held(), ALL)
         r = [x for x in self.lines("tr.jsonl") if x["v"] == "①"][0]["ret"]
         self.assertIn(f"① 실전 기준  수익률 {r:+.2f}% · 승률 100% (1승 0패)", m)
-        self.assertTrue(m.splitlines()[-1].startswith("④ 상승률+시간  수익률"))
+        self.assertTrue(m.splitlines()[-1].startswith("④ 깃대+시간  수익률"))
 
     def test_no_time_exit_when_max_hold_off(self):
         self.sig("BBB", 12.0, "11:00")
@@ -186,7 +190,7 @@ class Flow(Base):
     def test_day_end_summary(self):
         self.sig("KYNB", 2.00, "10:00")
         self.sig("CHEAP", 0.80, "10:01", strategy="BF_RESEARCH")
-        self.sig("MID", 6.00, "10:02", strategy="BF_RESEARCH", chg=60)
+        self.sig("MID", 6.00, "10:02", strategy="BF_RESEARCH", pole=20.0)
         self.px.update(KYNB=2.11, CHEAP=0.70, MID=6.01)
         self.tick("10:05")
         self.R.day_end(W["flat"], W, self.quote)
@@ -194,7 +198,7 @@ class Flow(Base):
         self.assertTrue(s.startswith("🧪 연구판 모의 결과 · 2026-11-30"))
         self.assertIn("신호 3건 (실전 범위 1 · 범위 밖 2)", s)
         self.assertIn("① 실전 기준 (+5/-5)\n   오늘 3건 1승 2패", s)
-        self.assertIn("② 상승률 (+5/-5)\n   오늘 2건 1승 1패", s)
+        self.assertIn("② 깃대 12% 미만 (+5/-5)\n   오늘 2건 1승 1패", s)
         self.assertNotIn("가격대별", s)
 
     def test_restart_restores_open_positions(self):
@@ -251,8 +255,8 @@ class LiveHook(unittest.TestCase):
 
     @staticmethod
     def R(T, k, chg=20.0):
-        return dict(trigger=T, ema=T * 0.99, vwap=T * 0.97, key=k, pb_low=T * 0.95, start=T * 0.9, high=T * 1.02,
-                    retr=30.0, pb=[1, 2], chg=chg, rvol=5.0, dollar=2.5e6)
+        return dict(trigger=T, ema=T * 0.99, vwap=T * 0.97, key=k, pb_low=T * 0.95, start=T * 0.95, high=T * 1.02,
+                    retr=30.0, pb=[1, 2], chg=chg, rvol=5.0, dollar=2.5e6)          # 깃대 +7.4% (12% 미만)
 
     def test_hot_routes_live_and_research_only(self):
         bot = self.bot

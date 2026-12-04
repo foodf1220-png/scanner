@@ -6,6 +6,7 @@ bf_live 의 Bull Flag 돌파 신호(실전 범위 BF + 범위 밖 BF_RESEARCH)�
 버전 (bf_config.json research.variants, 익절·손절은 버전마다 지정):
   filter.price_ranges        진입가 범위 (예 [[1,3],[10,20]])
   filter.chg_min / chg_max   신호 때 당일 상승률 % 범위
+  filter.pole_max_pct        깃대(1~5분 급등폭) % 상한 - 이 이상이면 과열로 보고 안 삼
   filter.et_start / et_end   신호 시각 (뉴욕) 범위 "HH:MM"
   filter.qqq_up              나스닥(QQQ) 장 초반이 올랐을 때만: 뉴욕 10:00 전이면 시가 대비 지금, 이후면 첫 30분 수익률 > 0
   only_reentry               그날 같은 종목 2번째 이후 신호만
@@ -161,6 +162,11 @@ class Research:
             lo, hi = flt.get("chg_min", -1e9), flt.get("chg_max", 1e9)
             if f["chg"] is None or not (lo <= f["chg"] <= hi):
                 return f"상승률 {f['chg']:+.0f}% ({lo:g}~{hi:g}%만)" if f["chg"] is not None else "상승률 확인 불가"
+        if flt.get("pole_max_pct") is not None:                       # 깃대(1~5분 급등폭)가 너무 크면 과열로 보고 안 삼
+            if f["pole_pct"] is None:
+                return "깃대 확인 불가"
+            if f["pole_pct"] >= flt["pole_max_pct"]:
+                return f"깃대 +{f['pole_pct']:.0f}% ({flt['pole_max_pct']:g}% 미만만)"
         if flt.get("et_start") or flt.get("et_end"):
             if not (flt.get("et_start", "00:00") <= f["et"] < flt.get("et_end", "99:99")):
                 return f"시간 밖 (뉴욕 {f['et']}, {flt.get('et_start', '')}~{flt.get('et_end', '')}만)"
