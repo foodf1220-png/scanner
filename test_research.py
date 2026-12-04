@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """연구판 모의(bf_research) 시험 (python test_research.py) - 가짜 시세·가짜 시각, 텔레그램 대신 목록에 저장
-설정: bf_config.json research = 4버전 (① 실전 기준 ② 깃대 12% 미만 ③ 02:30까지 ④ 깃대+시간), 모두 +5/-5, 전 가격대 $0.5~20,
-      시간 청산 없음, 재진입 포함"""
+Bull Flag 연구판은 2026-12-04 끔 (bf_config research.enabled false, 모의는 C자리 cz_live 로 교체).
+Research 클래스는 C자리 모의(cz_live.CZPaper)가 가상 청산·기록·누적에 그대로 쓰고, bf_live 연결부도 코드에 남아 있어서
+마지막 설정(OLD_RESEARCH: 4버전 ① 실전 기준 ② 깃대 12% 미만 ③ 02:30까지 ④ 깃대+시간, 모두 +5/-5, $0.5~20)을 직접 넣어 시험"""
 import json
 import os
 import shutil
@@ -14,7 +15,17 @@ import bf_core as BC
 import fl_core as FC
 from bf_research import Research
 
-CFG = BC.load_config()
+OLD_RESEARCH = {
+    "enabled": True, "fee_pct": 0.1, "tick_sec": 4, "price_ranges": [[0.5, 20.0]],
+    "variants": [
+        {"id": "①", "name": "실전 기준", "tp_pct": 5.0, "sl_pct": 5.0, "filter": {}},
+        {"id": "②", "name": "깃대 12% 미만", "tp_pct": 5.0, "sl_pct": 5.0, "filter": {"pole_max_pct": 12.0}},
+        {"id": "③", "name": "02:30까지", "tp_pct": 5.0, "sl_pct": 5.0, "filter": {"et_start": "09:30", "et_end": "12:30"}},
+        {"id": "④", "name": "깃대+시간", "tp_pct": 5.0, "sl_pct": 5.0,
+         "filter": {"pole_max_pct": 12.0, "et_start": "09:30", "et_end": "12:30"}},
+    ],
+}
+CFG = dict(BC.load_config(), research=OLD_RESEARCH)
 D = "2026-11-30"
 W = FC.day_windows(D, CFG)
 ALL = ["①", "②", "③", "④"]

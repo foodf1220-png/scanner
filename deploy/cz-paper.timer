@@ -1,0 +1,10 @@
+# C자리 모의매매 시작 타이머 - /etc/systemd/system/cz-paper.timer (실전 bf-live 09:20 보다 2분 뒤, git pull 겹치지 않게)
+[Unit]
+Description=Start C-zone paper trading on US trading days
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 09:22:00 America/New_York
+Persistent=false
+
+[Install]
+WantedBy=timers.target
