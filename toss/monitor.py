@@ -67,6 +67,10 @@ MAX_HOLD_MIN       = float(os.environ.get("MAX_HOLD_MIN", "0"))          # 체�
 FORCE_EXIT_KST     = os.environ.get("FORCE_EXIT_KST", "").strip()        # 예 "02:30": 한국 시각으로 전량 청산 (마감 10분 전보다 이르면)
 ACCOUNT_TARGET_PCT = float(os.environ.get("ACCOUNT_TARGET_PCT", "0"))    # 계좌 당일 +5% -> 전량 청산·신규 중단 (0 = 끔)
 ACCOUNT_STOP_PCT   = float(os.environ.get("ACCOUNT_STOP_PCT", "0"))      # 계좌 당일 -3% -> 전량 청산·신규 중단 (0 = 끔)
+# 예수금을 거의 다 쓰는 시장가 매수는 토스가 422 insufficient-buying-power 로 거절 (수수료·시장가 여유분을 따로 잡음).
+# 11/30~12/07 로그: 주문액이 예수금의 99.2% 이상이면 6건 모두 거절, 70% 이하는 모두 체결 -> 이만큼 남기고 주문
+BUY_BUFFER_PCT     = float(os.environ.get("BUY_BUFFER_PCT", "3"))
+BUY_RETRY_BUFFERS  = (6.0, 10.0, 15.0)   # 그래도 422 면 예수금을 다시 읽고 이만큼 남겨 재주문 (422 는 접수 전 거절 -> 중복 주문 아님)
 KST = ZoneInfo("Asia/Seoul")
 DAY_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "account_day.json")   # 당일 시작 금액·실현 손익·잠금 (bot.py 도 읽음)
 FLATTEN_BEFORE_MIN = 10            # 장 마감 10분 전 청산
@@ -464,6 +468,13 @@ def b(s):
     return f"<b>{html.escape(str(s))}</b>"
 
 
+def buy_qty(requested, available, price, buffer_pct):
+    """승인 금액과 (예수금 - 여유분) 중 작은 쪽으로 살 수 있는 정수 주식 수"""
+    if price <= 0:
+        return 0
+    return int(min(requested, available * (1 - buffer_pct / 100)) // price)
+
+
 def handle_approved(token, symbol, pos):
     if not is_market_open():
         log(f"{symbol} 매수 대기 중 (미국 정규장 시간 아님)")
@@ -476,14 +487,15 @@ def handle_approved(token, symbol, pos):
     account_seq = get_account_seq(token)
     requested = float(pos.get("budget") or 0)
     available = get_available_usd(token, account_seq)
-    budget = min(requested, available)
+    budget = min(requested, available * (1 - BUY_BUFFER_PCT / 100))
     price = get_current_price(token, symbol)
-    qty = int(budget // price) if price > 0 else 0
-    log(f"{symbol} 승인 ${requested:.2f} / 예수금 ${available:.2f} / 현재가 ${price:.2f} → {qty}주")
+    qty = buy_qty(requested, available, price, BUY_BUFFER_PCT)
+    log(f"{symbol} 승인 ${requested:.2f} / 예수금 ${available:.2f} / 현재가 ${price:.2f} → {qty}주"
+        f" (예수금 {BUY_BUFFER_PCT:g}% 여유)")
 
     if qty < 1:
         why = (f"달러 예수금 ${available:.2f} 부족 - 토스 앱에서 달러로 환전해주세요." if available < requested and available < price
-               else f"${budget:.2f} 로는 1주(${price:.2f})를 살 수 없어요 (소수점 주식 불가).")
+               else f"${max(budget, 0):.2f} 로는 1주(${price:.2f})를 살 수 없어요 (소수점 주식 불가, 예수금 {BUY_BUFFER_PCT:g}% 여유).")
         send_message(chat, f"⚠️ {b(symbol)} 매수 불가\n\n{why}")
         clear_symbol(symbol)
         return
@@ -502,29 +514,47 @@ def handle_approved(token, symbol, pos):
     if not update_position(symbol, expect="APPROVED", status="ORDERING", ordering_at=now_iso()):
         log(f"{symbol} 그사이 승인 취소·변경됨 - 주문 안 함")
         return
-    try:
-        result = place_market_buy(token, account_seq, symbol, qty)
-    except urllib.error.HTTPError as e:
-        code, msg = _read_error(e)
-        log(f"{symbol} 주문 실패 {e.code} {code}: {msg}")
-        if code == "insufficient-buying-power":
-            text = f"달러 잔고 부족 (예수금 ${available:.2f}) - 토스 앱에서 달러로 환전해주세요."
-        elif e.code == 403:
-            text = "토스가 이 서버 IP 를 허용하지 않아요 - 개발자 센터 허용 IP 확인 (3.232.83.165)."
-        else:
-            text = f"오류: {html.escape(msg)}"
-        send_message(chat, f"⚠️ {b(symbol)} 매수 실패\n{text}\n승인은 정리했어요.")
-        clear_symbol(symbol)
-        return
-    except Exception as e:                                        # 응답을 못 받음: 주문이 들어갔을 수도 있음 -> ORDERING 유지
-        log(f"{symbol} 주문 응답 오류: {type(e).__name__}: {e}")
-        send_message(chat, f"⚠️ {b(symbol)} 주문 응답을 받지 못했어요. 토스 앱에서 주문 여부를 확인해주세요.")
-        return
+    first_qty, retries = qty, list(BUY_RETRY_BUFFERS)
+    while True:
+        try:
+            result = place_market_buy(token, account_seq, symbol, qty)
+            break
+        except urllib.error.HTTPError as e:
+            code, msg = _read_error(e)
+            log(f"{symbol} 주문 실패 {e.code} {code}: {msg} ({qty}주 × ${price:.2f} = ${qty * price:.2f})")
+            if code == "insufficient-buying-power" and retries:   # 예수금 여유분 부족 -> 수량 줄여 다시 (접수 전 거절이라 중복 아님)
+                buf = retries.pop(0)
+                try:
+                    available = get_available_usd(token, account_seq)
+                except Exception as e2:
+                    log(f"{symbol} 예수금 재조회 실패 (직전 값 사용): {type(e2).__name__}: {e2}")
+                nxt = min(buy_qty(requested, available, price, buf),            # 새 예수금 기준
+                          int(first_qty * (1 - (buf - BUY_BUFFER_PCT) / 100)))  # 그래도 처음보다 최소 3%·7%·12% 줄임
+                if 1 <= nxt < qty:
+                    log(f"{symbol} 예수금 ${available:.2f} 의 {buf:g}% 를 남기고 재주문 {qty}주 → {nxt}주")
+                    qty = nxt
+                    continue
+            if code == "insufficient-buying-power":
+                text = (f"주문가능 달러 부족 - 예수금 ${available:.2f} 인데 {qty}주(${qty * price:.2f})도 거절됐어요.\n"
+                        f"다른 주문이 예수금을 잡고 있거나 달러가 부족한 경우예요 (토스 앱 확인).")
+            elif e.code == 403:
+                text = "토스가 이 서버 IP 를 허용하지 않아요 - 개발자 센터 허용 IP 확인 (3.232.83.165)."
+            else:
+                text = f"오류: {html.escape(msg)}"
+            send_message(chat, f"⚠️ {b(symbol)} 매수 실패\n{text}\n승인은 정리했어요.")
+            clear_symbol(symbol)
+            return
+        except Exception as e:                                    # 응답을 못 받음: 주문이 들어갔을 수도 있음 -> ORDERING 유지
+            log(f"{symbol} 주문 응답 오류: {type(e).__name__}: {e}")
+            send_message(chat, f"⚠️ {b(symbol)} 주문 응답을 받지 못했어요. 토스 앱에서 주문 여부를 확인해주세요.")
+            return
     order_id = result["result"]["orderId"]
     update_position(symbol, status="PENDING", order_id=order_id, ref_price=price, account_seq=account_seq,
                     order_qty=qty, base_qty=base_qty, base_avg=base_avg, ordered_at=now_iso())
     log(f"{symbol} 시장가 매수 주문 접수 {qty}주 (주문 {order_id})")
-    send_message(chat, f"🛒 {b(symbol)} 시장가 매수 주문 접수\n\n{qty}주 × ${price:.2f} = ${qty * price:.2f}\n체결되면 다시 알려드릴게요.")
+    cut = f"\n(예수금 한도 때문에 {first_qty}주 → {qty}주로 줄여 주문)" if qty < first_qty else ""
+    send_message(chat, f"🛒 {b(symbol)} 시장가 매수 주문 접수\n\n{qty}주 × ${price:.2f} = ${qty * price:.2f}{cut}\n"
+                       f"체결되면 다시 알려드릴게요.")
 
 
 def handle_pending(token, symbol, pos):
