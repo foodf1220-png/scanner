@@ -14,8 +14,15 @@ import vw_backtest as VB
 import vw_core as VC
 import vw_live as VL
 
-CFG = VC.load_config()
+CFG = VC.load_config()                         # 실제 설정 (12/08 사용자 지정: ③ σ 2% 이상만 하나)
 P, A = CFG["pattern"], CFG["account"]
+FOUR = [                                       # 처음 4버전 - 여러 버전 동시 매매·계좌 규칙 검증용
+    {"id": "①", "name": "+6/-6", "tp_pct": 6.0, "sl_pct": 6.0, "hold_min": 60},
+    {"id": "②", "name": "원안 +4/-7", "tp_pct": 4.0, "sl_pct": 7.0, "hold_min": 60},
+    {"id": "③", "name": "σ 2% 이상만", "tp_pct": 6.0, "sl_pct": 6.0, "hold_min": 60, "filter": {"min_sigma_pct": 2.0}},
+    {"id": "④", "name": "3σ", "tp_pct": 6.0, "sl_pct": 6.0, "hold_min": 60, "sigma_k": 3.0},
+]
+CFG4 = dict(CFG, research=dict(CFG["research"], variants=FOUR))
 D0 = "2026-11-30"
 W = FC.day_windows(pd.Timestamp(D0).date(), CFG)
 V1 = dict(tp_pct=6.0, sl_pct=6.0, hold_min=60)
@@ -139,9 +146,8 @@ class Core(unittest.TestCase):
 
     def test_config(self):
         v = CFG["research"]["variants"]
-        self.assertEqual([(x["id"], x["tp_pct"], x["sl_pct"], x["hold_min"], VC.sigma_of(x, P)) for x in v],
-                         [("①", 6, 6, 60, 2.5), ("②", 4, 7, 60, 2.5), ("③", 6, 6, 60, 2.5), ("④", 6, 6, 60, 3.0)])
-        self.assertEqual(v[2]["filter"]["min_sigma_pct"], 2.0)
+        self.assertEqual([(x["id"], x["name"], x["tp_pct"], x["sl_pct"], x["hold_min"], VC.sigma_of(x, P), x["filter"]["min_sigma_pct"])
+                          for x in v], [("③", "σ 2% 이상만", 6, 6, 60, 2.5, 2.0)])
         self.assertEqual((P["gap_min_pct"], P["min_price"], P["min_dollar_vol"]), (10.0, 1.0, 1e6))
         self.assertEqual((FC.clk(W["buy_start"]), FC.clk(W["buy_end"]), FC.clk(W["flat"])),
                          ("09:51ET(23:51KST)", "15:00ET(05:00KST)", "15:58ET(05:58KST)"))
@@ -161,8 +167,10 @@ class Base(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
+    cfg = CFG4
+
     def make(self):
-        return VL.VWPaper(CFG, log=lambda m: None, state_file=os.path.join(self.tmp, "st.json"),
+        return VL.VWPaper(self.cfg, log=lambda m: None, state_file=os.path.join(self.tmp, "st.json"),
                           trades_file=os.path.join(self.tmp, "tr.jsonl"), signals_file=os.path.join(self.tmp, "sg.jsonl"),
                           sender=self.sent.append)
 
@@ -250,7 +258,7 @@ class Paper(Base):
         self.R.day_end(W["flat"], W, lambda tks, W: {"BBB": (3.10, "토스")})
         s = self.sent[-1]
         self.assertTrue(s.startswith("🧪 VWAP 2.5σ 양봉 모의 결과 · 2026-11-30"))
-        self.assertIn("신호 2건 (2종목)", s)
+        self.assertIn("신호 2건 (2종목) · 가상 매수한 신호 2건", s)
         self.assertIn("① +6/-6 (+6/-6 60분)\n   오늘 2건 2승 0패 (승률 100%)", s)
         self.assertIn("④ 3σ (+6/-6 60분 · 3σ)\n   오늘 1건 1승 0패", s)
         self.assertIn("시간 청산 1 장 마감 청산 1", s)
@@ -263,6 +271,25 @@ class Paper(Base):
         R2.start_day(D0)
         self.assertEqual(len(R2.open), 3)
         self.assertEqual(R2.fired(), {"AAA|10:30"})
+
+
+class RealConfig(Base):
+    """실제 설정 (③ σ 2% 이상만 하나): σ 2% 미만 신호는 알림 없이 기록만, 넘으면 매수 알림"""
+    cfg = CFG
+
+    def test_only_variant3(self):
+        self.sig("LOW", 2.00, "10:30", sigma_pct=1.5)
+        self.assertEqual((self.R.open, self.sent), ([], []))
+        self.assertEqual(self.lines("sg.jsonl")[-1]["decide"], {"③": "σ 1.5% (2% 이상만)"})
+        self.sig("HIGH", 2.00, "10:31", sigma_pct=3.0)
+        self.assertEqual(self.held(), ["③"])
+        m = self.sent[-1]
+        self.assertIn("③ σ 2% 이상만  매수 $2.00 → 익절 $2.12 (+6%) / 손절 $1.88 (-6%) · 11:31 시간 청산", m)
+        self.assertEqual(len([x for x in m.splitlines() if "매수 $" in x]), 1)
+        self.assertEqual(self.R.describe(), "③ +6/-6 60분 · σ 2%↑")
+        self.R.day_end(W["flat"], W, lambda tks, W: {"HIGH": (2.05, "토스")})
+        self.assertIn("신호 2건 (2종목) · 가상 매수한 신호 1건", self.sent[-1])
+        self.assertIn("③ σ 2% 이상만 (+6/-6 60분 · σ 2%↑)\n   오늘 1건 1승 0패", self.sent[-1])
 
 
 class ReplayPB:
@@ -313,7 +340,7 @@ class Live(Base):
 
     def live(self, pb):
         VL._pb = lambda: pb
-        L = VL.VWLive(CFG)
+        L = VL.VWLive(CFG4)
         L.toss, L.paper, L.log = NoToss(), self.R, (lambda m: None)
         self.R.tick_sec = 0
         return L
@@ -341,7 +368,7 @@ class Live(Base):
         S = {k: VB.signals(X, CFG, k) for k in (2.5, 3.0)}
         live = self.lines("tr.jsonl")
         whys = set()
-        for v in CFG["research"]["variants"]:
+        for v in FOUR:
             bt = VB.run(VB.pick(S, v, P), v, CFG)
             lv = sorted((r for r in live if r["v"] == v["id"]), key=lambda r: (r["t_in"], r["tk"]))
             self.assertEqual([(r["tk"], f"{r['t_in']:%H:%M}", r["why"]) for r in bt],

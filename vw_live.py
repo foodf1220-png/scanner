@@ -97,7 +97,6 @@ class VWPaper(Research):
         self.nth[tk] = n
         f = features(sig, now, n)
         px = f["price"]
-        self.signals.append(dict(tk=tk, t=iso(now), px=px, key=sig.get("key")))
         E = px * (1 + FC.slip_pct(px, self.c) / 100)
         bought, lines_v, decide = [], [], {}
         for v in self.variants:
@@ -115,6 +114,7 @@ class VWPaper(Research):
             dead = f" · {pd.Timestamp(now).tz_convert(FC.ET_S) + pd.Timedelta(minutes=hold):%H:%M} 시간 청산" if hold else ""
             lines_v.append(f"{self.label(v)}  매수 {money(E)} → 익절 {money(TP)} (+{v['tp_pct']:g}%) / 손절 {money(SL)} "
                            f"(-{v['sl_pct']:g}%){dead}")
+        self.signals.append(dict(tk=tk, t=iso(now), px=px, key=sig.get("key"), bought=bool(bought)))
         self.append(self.signals_file, SIGNALS_FILE, dict(day=self.day, tk=tk, t=iso(now), **f, decide=decide))
         self.save()
         head = [f"🧪 VWAP {self.P['sigma_k']:g}σ 양봉 · {tk} {money(px)} ({src}) · 오늘 {n}번째",
@@ -239,8 +239,9 @@ class VWPaper(Research):
         today = [r for r in hist if r["day"] == self.day]
         days = sorted({r["day"] for r in hist})
         tks = collections.Counter(s["tk"] for s in self.signals)
+        nb = sum(1 for s in self.signals if s.get("bought"))
         lines = [f"🧪 VWAP {self.P['sigma_k']:g}σ 양봉 모의 결과 · {self.day}",
-                 (f"신호 {len(self.signals)}건 ({len(tks)}종목)" if self.signals else "오늘은 신호 없음"), ""]
+                 (f"신호 {len(self.signals)}건 ({len(tks)}종목) · 가상 매수한 신호 {nb}건" if self.signals else "오늘은 신호 없음"), ""]
         for v in self.variants:
             t = [r for r in today if r["v"] == v["id"]]
             a = [r for r in hist if r["v"] == v["id"]]
