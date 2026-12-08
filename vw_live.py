@@ -10,9 +10,13 @@ vw_live.py - VWAP 2.5σ 양봉 모의매매 (서버 vw-paper.service, 평일 뉴
                          토스 현재가로 가상 매수 (= 다음 봉 시가). 버전마다 계좌 규칙 확인 (동시 3 · 종목당 3번 · -2% · 3연패 쉼)
                          가상 보유 종목은 그 봉 고가·저가로도 익절·손절 확인
   4초마다: 가상 보유 종목 토스 현재가 -> 익절·손절·시간 청산
-  뉴욕 15:58: 남은 가상 포지션 정리 + 🧪 모의매매 텔레그램에 하루 요약
-[기록] state/vw_state.json (열린 가상 포지션·오늘 신호, 재시작해도 이어감), state/vw_trades.jsonl (끝난 거래 + 신호 특징),
-       state/vw_signals.jsonl (모든 신호 특징·버전별 결정), logs/vw_live_YYYYMMDD.log
+  뉴욕 15:58: 남은 가상 포지션 정리 + 🧪 모의매매 텔레그램에 하루 요약 (전략마다 따로)
+[두 전략] (12/08 사용자: 두 가지 나눠서 제목, 각각 누적 수익률·승률)
+  📉 A 바닥 반등 = 위 VWAP 2.5σ 양봉 (VWPaper)
+  🚀 B 급등 가는 차트 = 뉴욕 10:00 봉 시작 직후 감시 종목 09:30~09:59 모양 5개 체크 만점이면 가상 매수 +6/-6 (GoPaper, go_core)
+[기록] A: state/vw_state.json (열린 가상 포지션·오늘 신호, 재시작해도 이어감), state/vw_trades.jsonl (끝난 거래 + 신호 특징),
+       state/vw_signals.jsonl (모든 신호 특징·버전별 결정) / B: state/go_state.json, go_trades.jsonl, go_signals.jsonl
+       logs/vw_live_YYYYMMDD.log (둘 다)
 [실행] python vw_live.py          실시간 (서비스)
        python vw_live.py --check  최근 장으로 검색·판단 한 번 (알림·기록 없음)
 """
@@ -25,6 +29,7 @@ import traceback
 import pandas as pd
 
 import fl_core as FC
+import go_core as GC
 import vw_core as VC
 from bf_research import WHY_KO, Research
 from fl_core import KST_S, clk, day_windows, iso, money, now_et
@@ -33,6 +38,9 @@ from toss_quote import TossQuote
 STATE_FILE = os.path.join(FC.STATE_DIR, "vw_state.json")
 TRADES_FILE = os.path.join(FC.STATE_DIR, "vw_trades.jsonl")
 SIGNALS_FILE = os.path.join(FC.STATE_DIR, "vw_signals.jsonl")
+GO_STATE_FILE = os.path.join(FC.STATE_DIR, "go_state.json")             # B 급등 가는 차트 (12/08 추가) - A 와 따로 기록
+GO_TRADES_FILE = os.path.join(FC.STATE_DIR, "go_trades.jsonl")
+GO_SIGNALS_FILE = os.path.join(FC.STATE_DIR, "go_signals.jsonl")
 FEAT_KEYS = ("gap", "vwap", "sigma", "sigma_pct", "lower", "dist_sigma", "dollar_m", "bar_open", "bar_close")
 
 
@@ -57,6 +65,7 @@ class VWPaper(Research):
                  signals_file=SIGNALS_FILE, sender=None):
         super().__init__(cfg, log, dry, state_file, trades_file, signals_file, sender)
         self.A, self.P = cfg["account"], cfg["pattern"]
+        self.title = cfg.get("title") or f"VWAP {self.P['sigma_k']:g}σ 양봉"      # 알림 맨 앞 전략 이름 (A 바닥 반등)
 
     def _writable(self, path, default):
         return not self.dry
@@ -68,6 +77,8 @@ class VWPaper(Research):
             s += f" · {k:g}σ"
         if (v.get("filter") or {}).get("min_sigma_pct"):
             s += f" · σ {v['filter']['min_sigma_pct']:g}%↑"
+        if (v.get("filter") or {}).get("before_et"):
+            s += f" · 뉴욕 {v['filter']['before_et']} 전"
         return s
 
     def describe(self):
@@ -77,13 +88,7 @@ class VWPaper(Research):
         return {s["key"] for s in self.signals if s.get("key")}
 
     def reject(self, v, f):
-        k = VC.sigma_of(v, self.P)
-        if f.get("dist_sigma") is not None and f["dist_sigma"] < k:
-            return f"VWAP -{f['dist_sigma']:.1f}σ ({k:g}σ 이상만)"
-        lo = (v.get("filter") or {}).get("min_sigma_pct")
-        if lo and (f.get("sigma_pct") or 0) < lo:
-            return f"σ {f.get('sigma_pct', 0):.1f}% ({lo:g}% 이상만)"
-        return None
+        return VC.filter_reason(v, self.P, f)
 
     def today_rows(self, vid):
         return [r for r in self.history() if r["day"] == self.day and r["v"] == vid]
@@ -91,11 +96,21 @@ class VWPaper(Research):
     def block(self, v, tk, now):
         return VC.account_block(self.A, now, tk, [p for p in self.open if p["v"] == v["id"]], self.today_rows(v["id"]))
 
+    def feat(self, sig, now, n):
+        return features(sig, now, n)
+
+    def head(self, tk, px, src, n, f):
+        return [f"🧪 {self.title} · {tk} {money(px)} ({src}) · 오늘 {n}번째",
+                f"VWAP {self.P['sigma_k']:g}σ 양봉 · 갭 +{f.get('gap', 0):.0f}% · VWAP {money(f['vwap'])} · σ {f['sigma_pct']:.1f}% · "
+                f"하단선 {money(f['lower'])}",
+                f"신호 봉 뉴욕 {f['bar']} {money(f['bar_open'])} → {money(f['bar_close'])} (VWAP -{f['dist_sigma']:.1f}σ) · "
+                f"거래대금 ${f['dollar_m']:.1f}M"]
+
     def on_signal(self, sig, now, src="토스"):
         tk = sig["tk"]
         n = self.nth.get(tk, 0) + 1
         self.nth[tk] = n
-        f = features(sig, now, n)
+        f = self.feat(sig, now, n)
         px = f["price"]
         E = px * (1 + FC.slip_pct(px, self.c) / 100)
         bought, lines_v, decide = [], [], {}
@@ -117,12 +132,9 @@ class VWPaper(Research):
         self.signals.append(dict(tk=tk, t=iso(now), px=px, key=sig.get("key"), bought=bool(bought)))
         self.append(self.signals_file, SIGNALS_FILE, dict(day=self.day, tk=tk, t=iso(now), **f, decide=decide))
         self.save()
-        head = [f"🧪 VWAP {self.P['sigma_k']:g}σ 양봉 · {tk} {money(px)} ({src}) · 오늘 {n}번째",
-                f"갭 +{f.get('gap', 0):.0f}% · VWAP {money(f['vwap'])} · σ {f['sigma_pct']:.1f}% · 하단선 {money(f['lower'])}",
-                f"신호 봉 뉴욕 {f['bar']} {money(f['bar_open'])} → {money(f['bar_close'])} (VWAP -{f['dist_sigma']:.1f}σ) · "
-                f"거래대금 ${f['dollar_m']:.1f}M"]
+        head = self.head(tk, px, src, n, f)
         if not bought:
-            self.log(f"[VWAP] {tk} 신호 - 가상 매수 없음 ({'; '.join(lines_v)})")
+            self.log(f"[{self.title}] {tk} 신호 - 가상 매수 없음 ({'; '.join(lines_v)})")
             return
         self.send("\n".join(head + lines_v + ["(가상 매매 · 실제 주문 없음)", ""] + self.cum_lines()))
 
@@ -148,8 +160,8 @@ class VWPaper(Research):
         lines = []
         for r in done:
             icon = "🟢" if r["ret"] > 0 else "🔴"
-            lines.append(f"🧪 {icon} {self.label(dict(id=r['v'], name=r['name']))} {WHY_KO[r['why']]} · {r['tk']}  {r['ret']:+.2f}% "
-                         f"(${r['ret'] / 100 * self.A['trade_usd']:+,.0f})")
+            lines.append(f"🧪 {icon} {self.title} · {self.label(dict(id=r['v'], name=r['name']))} {WHY_KO[r['why']]} · {r['tk']}  "
+                         f"{r['ret']:+.2f}% (${r['ret'] / 100 * self.A['trade_usd']:+,.0f})")
             lines.append(f"   {money(r['E'])} → {money(r['X'])} · 보유 {r['hold']:.0f}분")
         for vid in dict.fromkeys(r["v"] for r in done):           # 이번 청산으로 그 버전 매매가 멈췄으면 알림
             v = next((x for x in self.variants if x["id"] == vid), None)
@@ -207,7 +219,7 @@ class VWPaper(Research):
                     X = (p["TP"], "tp")
                 if X:
                     done.append(self.close(p, slip(X[0]), X[1], now))
-                    self.log(f"[VWAP] {p['tk']} {WHY_KO[X[1]]} - 뉴욕 {t:%H:%M} 1분봉 (고 {money(b['High'])} 저 {money(b['Low'])})")
+                    self.log(f"[{self.title}] {p['tk']} {WHY_KO[X[1]]} - 뉴욕 {t:%H:%M} 1분봉 (고 {money(b['High'])} 저 {money(b['Low'])})")
                     break
         self._report(done, now)
 
@@ -218,30 +230,43 @@ class VWPaper(Research):
     def stat_usd(self, rows):
         return self.stat(rows) + (f" · 계좌 ${self.usd(rows):+,.0f}" if rows else "")
 
+    def cum_text(self, rows):
+        """누적 수익률 (계좌 기준: 거래당 금액으로 번 $ / 계좌) · 승률"""
+        if not rows:
+            return "거래 없음"
+        u, w = self.usd(rows), sum(r["ret"] > 0 for r in rows)
+        return (f"누적 수익률 {u / self.A['capital'] * 100:+.2f}% (${u:+,.0f}) · 승률 {w / len(rows) * 100:.0f}% "
+                f"({w}승 {len(rows) - w}패) · {len(rows)}건")
+
     def cum_lines(self):
         hist = self.history()
         if not hist:
-            return ["📊 전체 누적: 아직 끝난 거래 없음 (첫 청산부터 표시)"]
+            return [f"📊 {self.title} 누적: 아직 끝난 거래 없음 (첫 청산부터 표시)"]
         first = min(r["day"] for r in hist)
-        lines = [f"📊 전체 누적 ({first[5:].replace('-', '/')}부터 · 거래당 ${self.A['trade_usd']:,.0f} 기준)"]
+        lines = [f"📊 {self.title} 누적 ({first[5:].replace('-', '/')}부터 · 계좌 ${self.A['capital']:,.0f} · "
+                 f"거래당 ${self.A['trade_usd']:,.0f})"]
         for v in self.variants:
-            a = [r for r in hist if r["v"] == v["id"]]
-            lines.append(f"{self.label(v)}  " + (f"{self.short(a)} · ${self.usd(a):+,.0f}" if a else "거래 없음"))
+            lines.append(f"{self.label(v)}  {self.cum_text([r for r in hist if r['v'] == v['id']])}")
         return lines
+
+    def day_note(self):
+        """하루 요약에 덧붙일 줄 (B 는 10시 점검 결과)"""
+        return []
 
     def day_end(self, now, W, quote):
         self.tick(now, W, quote, force=True)
         for p in list(self.open):
             self.close(p, p["E"], "flat", now)
-            self.log(f"[VWAP] {p['tk']} 마감 가격 확인 불가 - 진입가로 정리")
+            self.log(f"[{self.title}] {p['tk']} 마감 가격 확인 불가 - 진입가로 정리")
         self.save()
         hist = self.history()
         today = [r for r in hist if r["day"] == self.day]
         days = sorted({r["day"] for r in hist})
         tks = collections.Counter(s["tk"] for s in self.signals)
         nb = sum(1 for s in self.signals if s.get("bought"))
-        lines = [f"🧪 VWAP {self.P['sigma_k']:g}σ 양봉 모의 결과 · {self.day}",
-                 (f"신호 {len(self.signals)}건 ({len(tks)}종목) · 가상 매수한 신호 {nb}건" if self.signals else "오늘은 신호 없음"), ""]
+        lines = [f"🧪 {self.title} 모의 결과 · {self.day}",
+                 (f"신호 {len(self.signals)}건 ({len(tks)}종목) · 가상 매수한 신호 {nb}건" if self.signals else "오늘은 신호 없음"),
+                 *self.day_note(), ""]
         for v in self.variants:
             t = [r for r in today if r["v"] == v["id"]]
             a = [r for r in hist if r["v"] == v["id"]]
@@ -249,10 +274,43 @@ class VWPaper(Research):
             lines.append(f"{self.label(v)} ({self.exit_text(v)})")
             lines.append(f"   오늘 {self.stat_usd(t)}" + (" · " + " ".join(f"{WHY_KO[k]} {why[k]}" for k in ("tp", "sl", "time", "flat")
                                                                   if why[k]) if t else ""))
-            lines.append(f"   누적 {len(days)}일 {self.stat_usd(a)}")
+            lines.append(f"   누적 {len(days)}일 · {self.cum_text(a)}")
         lines += ["", f"(가상 매매 · 계좌 ${self.A['capital']:,.0f} 거래당 ${self.A['trade_usd']:,.0f} · 수수료 {self.fee * 100:g}%·"
                       f"슬리피지 반영 · 실제 주문 없음)"]
         self.send("\n".join(lines))
+
+
+class GoPaper(VWPaper):
+    """B 급등 가는 차트: 뉴욕 10:00 에 첫 30분 모양 5개 체크 (go_core) 만점이면 가상 매수. 청산·계좌 규칙·누적은 A 와 같은 코드,
+    기록은 따로 (state/go_*)"""
+
+    def __init__(self, cfg, log=print, dry=False, state_file=GO_STATE_FILE, trades_file=GO_TRADES_FILE,
+                 signals_file=GO_SIGNALS_FILE, sender=None):
+        g = cfg.get("go") or {}
+        sub = dict(cfg, title=g.get("title") or "가는 차트", research=dict(cfg["research"], variants=g["variants"]))
+        super().__init__(sub, log, dry, state_file, trades_file, signals_file, sender)
+        self.G = GC.go_cfg(cfg)
+        self.note = None                                                  # 10시 점검 결과 (하루 요약용)
+
+    def feat(self, sig, now, n):
+        f = dict(price=float(sig["px"]), nth=n, et=f"{pd.Timestamp(now).tz_convert(FC.ET_S):%H:%M}",
+                 bar=f"{pd.Timestamp(sig['t_last']).tz_convert(FC.ET_S):%H:%M}", gap=round(float(sig["gap"]), 3))
+        for k in ("score", "hi_min", "above_pct", "range_pos", "pm_high", "pm_gap_pct", "close", "open", "vwap", "dollar_m"):
+            if sig.get(k) is not None:
+                f[k] = round(float(sig[k]), 6)
+        f["checks"] = list(sig["checks"])
+        f["lows"] = [round(float(x), 6) for x in sig["lows"]]
+        return f
+
+    def head(self, tk, px, src, n, f):
+        s = dict(f, checks=f["checks"], lows=f["lows"], pm_gap_pct=f.get("pm_gap_pct"))
+        return ([f"🧪 {self.title} · {tk} {money(px)} ({src})",
+                 f"뉴욕 10시 점수 {f['score']:.0f}/5 · 갭 +{f['gap']:.0f}% · 시가 {money(f['open'])} → 09:59 {money(f['close'])} "
+                 f"({(f['close'] / f['open'] - 1) * 100:+.1f}%) · 거래대금 ${f['dollar_m']:.1f}M"]
+                + [f"  {x}" for x in GC.check_text(s)])
+
+    def day_note(self):
+        return [self.note] if self.note else []
 
 
 class VWLive:
@@ -261,6 +319,8 @@ class VWLive:
         self.toss = TossQuote()
         self.toss_err_t = 0.0
         self.paper = VWPaper(cfg, self.log, dry=check)
+        self.go = GoPaper(cfg, self.log, dry=check) if (cfg.get("go") or {}).get("enabled") else None
+        self.go_done = False                                                # 오늘 10시 점검 끝났는지
         self.kmin = min([self.P["sigma_k"]] + [VC.sigma_of(v, self.P) for v in self.paper.variants])
         self.uni, self.cands = {}, {}
         self.seen, self.fired = {}, set()
@@ -322,11 +382,66 @@ class VWLive:
         return new
 
     # ───────── 1분봉 마감 ─────────
+    def papers(self):
+        return [self.paper] + ([self.go] if self.go else [])
+
+    def go_time(self, W):
+        return W["open"].normalize() + pd.Timedelta(minutes=VC._hm(self.go.G["check_et"]))
+
+    def go_check(self, now, W):
+        """B: 10:00 봉 시작 직후 감시 종목 (갭 +10%) 의 09:30~09:59 1분봉 + 프리마켓 고가 -> 5개 체크 만점이면 가상 매수 (거래대금 큰 순서)"""
+        G, tks = self.go.G, sorted(self.cands)
+        if not tks:
+            self.go.note = "10시 점검: 갭 +10% 감시 종목 없음"
+            self.log(f"[{self.go.title}] {self.go.note}")
+            return
+        data = _pb().download(tks, chunk=50, period="1d", interval="1m", prepost=True)
+        cur = now.floor("min")
+        cnt, hits, lines = collections.Counter(), [], []
+        for tk in tks:
+            bars, pmh = GC.split_pre(data.get(tk), W)
+            s = GC.score(bars[bars.index < cur], pmh, G, W)
+            why = GC.passes(s, self.cands[tk]["gap"], G)
+            if s:
+                cnt[s["score"]] += 1
+                lines.append(f"{tk} {s['score']}점")
+            if why is None:
+                hits.append((tk, s))
+        self.go.note = (f"10시 점검: 감시 {len(tks)}종목 · " + " ".join(f"{k}점 {cnt[k]}" for k in range(5, -1, -1) if cnt[k])
+                        + f" · 매수 조건 맞음 {len(hits)}")
+        self.log(f"[{self.go.title}] {self.go.note} | " + ", ".join(lines[:40]))
+        if not hits:
+            return
+        hits.sort(key=lambda x: -x[1]["dollar_m"])
+        px = self.quote([tk for tk, _ in hits], W)
+        for tk, s in hits:
+            if tk not in px:
+                self.log(f"{tk} 가는 차트 - 현재가 없음, 안 삼")
+                continue
+            p, src = px[tk]
+            self.go.on_signal(dict(s, tk=tk, key=f"{tk}|GO", px=p, gap=self.cands[tk]["gap"]), now, src)
+
+    def go_step(self, now, W):
+        """B: 10:00 봉 시작 뒤 첫 1분봉 처리 때 한 번. 90초 넘게 늦으면 (재시작 등) 안 삼"""
+        if not self.go or self.go_done or now < self.go_time(W):
+            return
+        self.go_done = True
+        if now - self.go_time(W) > pd.Timedelta(seconds=float(self.c.get("fresh_sec", 90))):
+            self.go.note = f"10시 점검 못 함 (뉴욕 {now.tz_convert(FC.ET_S):%H:%M} 에 시작 - 늦어서 안 삼)"
+            self.log(f"[{self.go.title}] {self.go.note}")
+            return
+        try:
+            self.go_check(now, W)
+        except Exception as e:
+            self.log(f"가는 차트 10시 점검 오류: {type(e).__name__}: {e}")
+            traceback.print_exc()
+
     def minute(self, now, W):
         """감시 종목 + 가상 보유 종목 1분봉 -> 방금 끝난 봉 신호면 가상 매수, 보유 종목은 봉 고가·저가로 청산 확인"""
-        held = {p["tk"] for p in self.paper.open}
+        held = {p["tk"] for x in self.papers() for p in x.open}
         tks = sorted(set(self.cands if now <= W["buy_end"] + pd.Timedelta(minutes=2) else []) | held)
         if not tks:
+            self.go_step(now, W)
             return
         t0 = time.time()
         data = _pb().download(tks, chunk=50, period="1d", interval="1m", prepost=False)
@@ -360,8 +475,10 @@ class VWLive:
             self.seen[tk] = D["t"][-1]
         if late:
             self.log("지나간 봉 신호 (늦게 봐서 안 삼): " + ", ".join(f"{tk} {n}건" for tk, n in late.items()))
-        if self.paper.open:
-            self.paper.bar_check(now, bars_by)
+        for x in self.papers():
+            if x.open:
+                x.bar_check(now, bars_by)
+        self.go_step(now, W)
         if buys and now < W["flat"]:
             if self.paper.open:                                         # 이번 분에 끝난 것 먼저 정리 (빈자리·연패 판단이 백테스트와 같게)
                 self.paper.tick(now, W, self.quote, force=True)
@@ -388,12 +505,16 @@ class VWLive:
         if W is None:
             self.log(f"{d} 미국 휴장일 - 종료")
             return
-        self.paper.start_day(d)
+        for x in self.papers():
+            x.start_day(d)
         self.fired |= self.paper.fired()
+        if self.go and self.go.signals:                                     # 재시작: 오늘 10시 점검은 이미 함
+            self.go_done = True
         if now >= W["flat"]:
             self.log("오늘 장이 끝났습니다 - 종료")
-            if self.paper.open:
-                self.paper.day_end(now, W, self.quote)
+            for x in self.papers():
+                if x.open:
+                    x.day_end(now, W, self.quote)
             return
         self.uni = load_universe()
         tq = "?"
@@ -403,9 +524,12 @@ class VWLive:
             except Exception as e:
                 tq = f"실패 → 야후 사용 ({type(e).__name__}: {e})"
         P, A = self.P, self.paper.A
-        self.log(f"VWAP 모의 시작 (주문 없음) | 신호 봉 {clk(W['buy_start'])}~{clk(W['buy_end'])} · 정리 {clk(W['flat'])} | "
+        self.log(f"모의 시작 (주문 없음) | {self.paper.title}: 신호 봉 {clk(W['buy_start'])}~{clk(W['buy_end'])} · 정리 {clk(W['flat'])} · "
                  f"갭 +{P['gap_min_pct']:g}% · ${P['min_price']:g} 이상 · 거래대금 ${P['min_dollar_vol'] / 1e6:g}M · "
-                 f"종가 <= VWAP - {P['sigma_k']:g}σ · 양봉 | 버전 {self.paper.describe()} | 계좌 동시 {A['max_positions']} · "
+                 f"종가 <= VWAP - {P['sigma_k']:g}σ · 양봉 · 버전 {self.paper.describe()} | "
+                 + (f"{self.go.title}: {clk(self.go_time(W))} 5개 체크 {self.go.G['score_min']}점 이상 · 버전 {self.go.describe()} | "
+                    if self.go else "") +
+                 f"계좌 (전략마다 따로) 동시 {A['max_positions']} · "
                  f"종목당 {A['max_entries_per_ticker']}번 · -{A['day_stop_pct']:g}% · {A['loss_streak']}연패 {A['rest_min']}분 쉼 | "
                  + (f"현재가 토스 - {tq}" if self.toss.enabled else "현재가 야후 (토스 키 없음)"))
         start = W["open"] + pd.Timedelta(minutes=1)
@@ -416,11 +540,12 @@ class VWLive:
             now = now_et()
             if now >= W["flat"]:
                 self.log(f"정리 시각 {clk(W['flat'])} - 가상 포지션 정리·요약 후 종료")
-                try:
-                    self.paper.day_end(now, W, self.quote)
-                except Exception as e:
-                    self.log(f"장 마감 정리 오류: {type(e).__name__}: {e}")
-                    traceback.print_exc()
+                for x in self.papers():                                     # A, B 따로 요약
+                    try:
+                        x.day_end(now, W, self.quote)
+                    except Exception as e:
+                        self.log(f"{x.title} 장 마감 정리 오류: {type(e).__name__}: {e}")
+                        traceback.print_exc()
                 break
             steps = []
             if now <= W["buy_end"] and (self.next_scan is None or now >= self.next_scan):
@@ -430,8 +555,9 @@ class VWLive:
             if m != self.last_min and now >= W["buy_start"] - pd.Timedelta(minutes=1):
                 self.last_min = m
                 steps.append(("1분봉", lambda: self.minute(now, W)))
-            if self.paper.open:
-                steps.append(("가상 청산 확인", lambda: self.paper.tick(now, W, self.quote)))
+            for x in self.papers():
+                if x.open:
+                    steps.append((f"{x.title} 가상 청산 확인", lambda x=x: x.tick(now, W, self.quote)))
             for name, fn in steps:
                 try:
                     fn()
@@ -464,6 +590,23 @@ class VWLive:
                 print(f"  {s['t']:%H:%M} {tk:6s} 종가 {money(s['bar_close'])} VWAP {money(s['vwap'])} -{s['dist_sigma']:.1f}σ "
                       f"σ {s['sigma_pct']:.1f}% 거래대금 ${s['dollar_m']:.1f}M -> 버전 {buy or '없음'} (계좌 규칙 전)")
         print(f"[점검] 신호 {n}건 (실시간이었다면 위 시각 다음 분에 가상 매수)")
+        if self.go and new:
+            G = self.go.G
+            pre = pb.download(new, chunk=50, period="5d", interval="1m", prepost=True)
+            print(f"[점검] {self.go.title} - {clk(self.go_time(W))} 점수 (3점 이상만 표시)")
+            hits = 0
+            for tk in new:
+                raw = pre.get(tk)
+                if raw is not None and len(raw):
+                    t = (raw.index if raw.index.tz is not None else raw.index.tz_localize("UTC")).tz_convert(FC.ET_S)
+                    raw = raw[t.date == d]
+                bars, pmh = GC.split_pre(raw, W)
+                s = GC.score(bars[bars.index < self.go_time(W)], pmh, G, W)
+                why = GC.passes(s, self.cands[tk]["gap"], G)
+                hits += why is None
+                if s and s["score"] >= 3:
+                    print(f"  {tk:6s} {s['score']}점 -> {'가상 매수' if why is None else why} | " + " ".join(GC.check_text(s)))
+            print(f"[점검] 가는 차트 매수 조건 맞음 {hits}종목")
 
 
 def main():

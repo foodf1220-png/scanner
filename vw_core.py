@@ -68,6 +68,28 @@ def sigma_of(v, P):
     return float(v.get("sigma_k") or P["sigma_k"])
 
 
+def bar_et(t):
+    """신호 봉 시작 시각 -> 뉴욕 'HH:MM'"""
+    return f"{pd.Timestamp(t).tz_convert(FC.ET_S):%H:%M}"
+
+
+def filter_reason(v, P, f):
+    """버전 조건에 안 맞으면 이유, 맞으면 None (모의 봇 VWPaper.reject · 백테스트 pick 공용)
+    f: dist_sigma (VWAP 아래 몇 σ) · sigma_pct (σ / VWAP %) · bar (신호 봉 뉴욕 HH:MM). 없는 값은 확인 안 함
+    filter.min_sigma_pct = σ 가 VWAP 의 이 % 이상만 / filter.before_et = 신호 봉이 뉴욕 이 시각 전만"""
+    k = sigma_of(v, P)
+    if f.get("dist_sigma") is not None and f["dist_sigma"] < k:
+        return f"VWAP -{f['dist_sigma']:.1f}σ ({k:g}σ 이상만)"
+    flt = v.get("filter") or {}
+    lo = flt.get("min_sigma_pct")
+    if lo and (f.get("sigma_pct") or 0) < lo:
+        return f"σ {f.get('sigma_pct', 0):.1f}% ({lo:g}% 이상만)"
+    end = flt.get("before_et")
+    if end and f.get("bar") and _hm(f["bar"]) >= _hm(end):
+        return f"신호 봉 뉴욕 {f['bar']} ({end} 전만)"
+    return None
+
+
 # ═════════════════════ 지표 ═════════════════════
 def day_arrays(bars):
     """그날 정규장 1분봉 (fl_core.regular_1m 결과) -> 배열 + 누적 VWAP·σ·거래대금. 봉 없으면 None"""

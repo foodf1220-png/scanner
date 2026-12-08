@@ -117,9 +117,9 @@ def signals(X, cfg, k):
 
 
 def pick(S, v, P):
-    """버전의 σ 배수·σ 하한에 맞는 신호 (모의 봇 VWPaper.reject 와 같은 기준)"""
-    lo = (v.get("filter") or {}).get("min_sigma_pct") or 0
-    return [s for s in S[VC.sigma_of(v, P)] if s["sigma_pct"] >= lo]
+    """버전의 σ 배수·조건 (σ 하한·시각) 에 맞는 신호 (모의 봇 VWPaper.reject 와 같은 vw_core.filter_reason)"""
+    return [s for s in S[VC.sigma_of(v, P)]
+            if not VC.filter_reason(v, P, dict(sigma_pct=s["sigma_pct"], bar=VC.bar_et(s["t"])))]
 
 
 def run(sigs, v, cfg, fee=None):
@@ -130,7 +130,7 @@ def run(sigs, v, cfg, fee=None):
         byday[s["day"]].append(s)
     for d in sorted(byday):
         open_, closed = [], []
-        for s in sorted(byday[d], key=lambda s: (s["te"], s["tk"])):
+        for s in sorted(byday[d], key=lambda s: (s["te"], s.get("rank", 0), s["tk"])):   # rank: 같은 시각이면 작은 것 먼저 (가는 차트 = -거래대금)
             for p in sorted([p for p in open_ if p["t_out"] <= s["te"]], key=lambda p: p["t_out"]):
                 open_.remove(p)
                 closed.append(p)

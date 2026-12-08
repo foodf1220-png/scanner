@@ -10,6 +10,8 @@ import numpy as np
 import pandas as pd
 
 import fl_core as FC
+import go_backtest as GB
+import go_core as GC
 import vw_backtest as VB
 import vw_core as VC
 import vw_live as VL
@@ -148,6 +150,13 @@ class Core(unittest.TestCase):
         v = CFG["research"]["variants"]
         self.assertEqual([(x["id"], x["name"], x["tp_pct"], x["sl_pct"], x["hold_min"], VC.sigma_of(x, P), x["filter"]["min_sigma_pct"])
                           for x in v], [("③", "σ 2% 이상만", 6, 6, 60, 2.5, 2.0)])
+        self.assertEqual(CFG["title"], "📉 A 바닥 반등")
+        g = CFG["go"]
+        self.assertEqual((g["enabled"], g["title"], g["variants"]),
+                         (True, "🚀 B 급등 가는 차트", [{"id": "B", "name": "10시 5점 만점", "tp_pct": 6.0, "sl_pct": 6.0, "hold_min": 0}]))
+        G = GC.go_cfg(CFG)
+        self.assertEqual((G["check_et"], G["score_min"], G["hi_after_min"], G["above_vwap_pct"], G["range_pos_min"], G["gap_min_pct"],
+                          G["min_price"], G["min_dollar_vol"]), ("10:00", 5, 10, 70.0, 0.6, 10.0, 1.0, 1e6))
         self.assertEqual((P["gap_min_pct"], P["min_price"], P["min_dollar_vol"]), (10.0, 1.0, 1e6))
         self.assertEqual((FC.clk(W["buy_start"]), FC.clk(W["buy_end"]), FC.clk(W["flat"])),
                          ("09:51ET(23:51KST)", "15:00ET(05:00KST)", "15:58ET(05:58KST)"))
@@ -199,13 +208,13 @@ class Paper(Base):
         self.assertEqual((p1["TP"], p1["SL"], p1["hold"]), (2.12, 1.88, 60))
         self.assertEqual((p2["TP"], p2["SL"]), (2.08, 1.86))
         m = self.sent[-1]
-        self.assertTrue(m.startswith("🧪 VWAP 2.5σ 양봉 · AAA $2.00 (토스) · 오늘 1번째"))
-        self.assertIn("갭 +25% · VWAP $2.14 · σ 2.5% · 하단선 $2.01", m)
+        self.assertTrue(m.startswith("🧪 📉 A 바닥 반등 · AAA $2.00 (토스) · 오늘 1번째"))
+        self.assertIn("VWAP 2.5σ 양봉 · 갭 +25% · VWAP $2.14 · σ 2.5% · 하단선 $2.01", m)
         self.assertIn("신호 봉 뉴욕 10:29 $1.98 → $2.00 (VWAP -2.6σ) · 거래대금 $12.3M", m)
         self.assertIn("① +6/-6  매수 $2.00 → 익절 $2.12 (+6%) / 손절 $1.88 (-6%) · 11:30 시간 청산", m)
         self.assertIn("② 원안 +4/-7  매수 $2.00 → 익절 $2.08 (+4%) / 손절 $1.86 (-7%)", m)
         self.assertIn("④ 3σ  - VWAP -2.6σ (3σ 이상만)", m)
-        self.assertTrue(m.splitlines()[-1].startswith("📊 전체 누적: 아직 끝난 거래 없음"))
+        self.assertTrue(m.splitlines()[-1].startswith("📊 📉 A 바닥 반등 누적: 아직 끝난 거래 없음"))
         self.sig("LOW", 3.00, "10:31", dist=3.4, sigma_pct=1.2)
         self.assertEqual(self.held("LOW"), ["①", "②", "④"])
         self.assertEqual(self.lines("sg.jsonl")[-1]["decide"]["③"], "σ 1.2% (2% 이상만)")
@@ -219,7 +228,7 @@ class Paper(Base):
         q = lambda tks, W: {tk: (1.88, "토스") for tk in tks}                       # ①③④ 손절가 $1.88 (② 는 $1.86 이라 그대로)
         self.R.tick(t_of("10:40"), W, q, force=True)
         self.assertIn("⏸ ① +6/-6 3연속 손실 - 뉴욕 11:10까지 쉼", self.sent[-1])     # 3 x -$66 = -$197 (아직 -2% 아님)
-        self.assertIn("🧪 🔴 ① +6/-6 손절 · A1  -6.56% ($-66)", self.sent[-1])
+        self.assertIn("🧪 🔴 📉 A 바닥 반등 · ① +6/-6 손절 · A1  -6.56% ($-66)", self.sent[-1])
         self.assertEqual(self.held(), ["②", "②", "②"])
         self.sig("B1", 2.0, "10:50")
         self.assertEqual(self.held("B1"), [])
@@ -257,12 +266,15 @@ class Paper(Base):
         self.sig("BBB", 3.00, "15:00", dist=3.2)
         self.R.day_end(W["flat"], W, lambda tks, W: {"BBB": (3.10, "토스")})
         s = self.sent[-1]
-        self.assertTrue(s.startswith("🧪 VWAP 2.5σ 양봉 모의 결과 · 2026-11-30"))
+        self.assertTrue(s.startswith("🧪 📉 A 바닥 반등 모의 결과 · 2026-11-30"))
         self.assertIn("신호 2건 (2종목) · 가상 매수한 신호 2건", s)
         self.assertIn("① +6/-6 (+6/-6 60분)\n   오늘 2건 2승 0패 (승률 100%)", s)
         self.assertIn("④ 3σ (+6/-6 60분 · 3σ)\n   오늘 1건 1승 0패", s)
         self.assertIn("시간 청산 1 장 마감 청산 1", s)
         self.assertIn("계좌 $+", s)
+        rows = [r for r in self.lines("tr.jsonl") if r["v"] == "①"]
+        u = sum(r["ret"] for r in rows) * 10
+        self.assertIn(f"   누적 1일 · 누적 수익률 {u / 10000 * 100:+.2f}% (${u:+,.0f}) · 승률 100% (2승 0패) · 2건", s)
         self.assertEqual(self.R.open, [])
 
     def test_restart_restores_positions_and_keys(self):
@@ -274,7 +286,7 @@ class Paper(Base):
 
 
 class RealConfig(Base):
-    """실제 설정 (③ σ 2% 이상만 하나): σ 2% 미만 신호는 알림 없이 기록만, 넘으면 매수 알림"""
+    """실제 설정 A (③ σ 2% 이상만 하나): σ 2% 미만 신호는 알림 없이 기록만, 넘으면 매수 알림"""
     cfg = CFG
 
     def test_only_variant3(self):
@@ -290,6 +302,69 @@ class RealConfig(Base):
         self.R.day_end(W["flat"], W, lambda tks, W: {"HIGH": (2.05, "토스")})
         self.assertIn("신호 2건 (2종목) · 가상 매수한 신호 1건", self.sent[-1])
         self.assertIn("③ σ 2% 이상만 (+6/-6 60분 · σ 2%↑)\n   오늘 1건 1승 0패", self.sent[-1])
+        self.assertIn("누적 수익률 +0.", self.sent[-1])
+
+    def test_time_filter_rule_shared(self):
+        """filter.before_et (지금 설정엔 없음): 모의 reject 와 백테스트 pick 이 같은 vw_core.filter_reason"""
+        v5 = dict(CFG["research"]["variants"][0], id="⑤", filter={"min_sigma_pct": 2.0, "before_et": "12:00"})
+        S = {2.5: [dict(sigma_pct=2.5, t=t_of(h)) for h in ("10:00", "11:59", "12:00", "14:30")] + [dict(sigma_pct=1.9, t=t_of("10:00"))]}
+        self.assertEqual([f"{s['t']:%H:%M}" for s in VB.pick(S, v5, P)], ["10:00", "11:59"])
+        self.assertEqual(self.R.reject(v5, dict(sigma_pct=2.5, bar="12:00")), "신호 봉 뉴욕 12:00 (12:00 전만)")
+        self.assertIsNone(self.R.reject(v5, dict(sigma_pct=2.5, bar="11:59")))
+
+
+def go_day(seed, going=True, p0=2.0, pm_hi=2.1, vol=60000.0):
+    """프리마켓 (08:00~09:29) + 정규장 하루. going: 시가 직후 눌림 -> 저점 높이며 VWAP 위로 상승, 09:59 가 30분 고점·프리마켓 고가 위
+    (5점) / 아니면 시가가 고점이고 계속 하락 (0점). 10:00 부터는 무작위 (익절·손절 둘 다 나오게)"""
+    rng = np.random.default_rng(seed)
+    pre_idx = pd.date_range(t_of("08:00"), t_of("09:29"), freq="1min")
+    pre = [(p0 * 0.98, (pm_hi if i == 30 else p0 * 0.99), p0 * 0.97, p0 * 0.98, 3000.0) for i in range(len(pre_idx))]
+    path = (list(np.linspace(p0, p0 * 0.97, 4)) + list(np.linspace(p0 * 0.975, p0 * 1.15, 26))) if going \
+        else list(np.linspace(p0 * 0.995, p0 * 0.85, 30))
+    rows, c = [], p0
+    for x in path:
+        o, c = c, x
+        rows.append((o, max(o, c) * 1.002, min(o, c) * 0.998, c, vol))
+    drift = 0.003 if seed % 2 else -0.003
+    for _ in range(360):
+        o = c
+        c = o * (1 + drift + rng.normal(0, 0.004))
+        rows.append((o, max(o, c) * 1.002, min(o, c) * 0.998, c, vol))
+    reg = frame([tuple(round(v, 4) if j < 4 else v for j, v in enumerate(r)) for r in rows])
+    return pd.concat([pd.DataFrame(pre, index=pre_idx, columns=reg.columns), reg])
+
+
+class Go(unittest.TestCase):
+    G = GC.go_cfg(CFG)
+
+    def test_score_going_vs_dying(self):
+        bars, pmh = GC.split_pre(go_day(1), W)
+        self.assertAlmostEqual(pmh, 2.1)
+        s = GC.score(bars, pmh, self.G, W)
+        self.assertEqual((s["score"], s["checks"]), (5, [True] * 5))
+        self.assertGreaterEqual(s["hi_min"], 10)
+        self.assertGreaterEqual(s["above_pct"], 70)
+        self.assertEqual(f"{s['t_last']:%H:%M}", "09:59")                          # 10:00 봉은 안 봄 (미래 데이터 없음)
+        d = GC.score(*GC.split_pre(go_day(2, going=False), W), self.G, W)
+        self.assertEqual((d["score"], d["hi_min"]), (0, 0.0))
+        self.assertEqual(GC.passes(d, 20.0, self.G), "0점 (5점 이상만)")
+        self.assertIsNone(GC.passes(s, 20.0, self.G))
+        self.assertEqual(GC.passes(s, 8.0, self.G), "갭 +8% (10% 이상만)")
+        self.assertEqual(GC.passes(None, 20.0, self.G), "10시 전 1분봉 부족")
+        nopm = GC.score(GC.split_pre(go_day(1), W)[0], None, self.G, W)          # 프리마켓 없으면 5번 체크 실패
+        self.assertEqual((nopm["score"], nopm["checks"][4]), (4, False))
+        txt = GC.check_text(s)
+        self.assertEqual(len(txt), 5)
+        self.assertTrue(txt[0].startswith("✅ 시가 뒤 고점 (29분째)"))
+        self.assertIn("✅ 프리마켓 고가 돌파 (+", txt[4])
+
+    def test_score_ignores_bars_after_check(self):
+        full = go_day(1)
+        bars, pmh = GC.split_pre(full, W)
+        a = GC.score(bars, pmh, self.G, W)
+        b = GC.score(bars[bars.index < t_of("10:00")], pmh, self.G, W)
+        self.assertEqual({k: a[k] for k in ("score", "hi_min", "above_pct", "range_pos")},
+                         {k: b[k] for k in ("score", "hi_min", "above_pct", "range_pos")})
 
 
 class ReplayPB:
@@ -338,27 +413,32 @@ class Live(Base):
         VL._pb = self._orig
         super().tearDown()
 
-    def live(self, pb):
+    def live(self, pb, go=None):
         VL._pb = lambda: pb
         L = VL.VWLive(CFG4)
-        L.toss, L.paper, L.log = NoToss(), self.R, (lambda m: None)
+        L.toss, L.paper, L.go, L.log = NoToss(), self.R, go, (lambda m: None)    # go: B (없으면 끔 - 실제 state 파일 안 건드림)
         self.R.tick_sec = 0
+        if go:
+            go.tick_sec = 0
         return L
 
-    def replay(self, L, pb, until=None):
-        m = W["open"] + FC.MIN
+    def replay(self, L, pb, until=None, start=None):
+        m = start or W["open"] + FC.MIN
         end = until or W["flat"]
         while m <= end:
             now = m + pd.Timedelta(seconds=6)
             pb.now = now
             if now >= W["flat"]:
-                self.R.day_end(now, W, L.quote)
+                for x in L.papers():
+                    x.day_end(now, W, L.quote)
                 break
             L.minute(now, W)
-            self.R.tick(now, W, L.quote, force=True)
+            for x in L.papers():
+                x.tick(now, W, L.quote, force=True)
             m += FC.MIN
 
-    def test_replay_matches_backtest_all_variants(self):
+    def replay_vs_backtest(self, variants, trades="tr.jsonl"):
+        """무작위 8종목 하루를 실시간처럼 돌린 모의 거래 = 백테스트 거래 (버전마다). 버전별 백테스트 거래 반환"""
         full = {f"T{s}": walk_day(s, p0=2.0 + s % 5) for s in range(1, 9)}
         pb = ReplayPB(full)
         L = self.live(pb)
@@ -366,16 +446,77 @@ class Live(Base):
         self.replay(L, pb)
         X = [dict(day=D0, tk=tk, D=VC.day_arrays(FC.regular_1m(df, W)), W=W, gap=20.0) for tk, df in full.items()]
         S = {k: VB.signals(X, CFG, k) for k in (2.5, 3.0)}
-        live = self.lines("tr.jsonl")
-        whys = set()
-        for v in FOUR:
+        live, out = self.lines(trades), {}
+        for v in variants:
             bt = VB.run(VB.pick(S, v, P), v, CFG)
             lv = sorted((r for r in live if r["v"] == v["id"]), key=lambda r: (r["t_in"], r["tk"]))
             self.assertEqual([(r["tk"], f"{r['t_in']:%H:%M}", r["why"]) for r in bt],
                              [(r["tk"], f"{pd.Timestamp(r['t_in']).tz_convert(FC.ET_S):%H:%M}", r["why"]) for r in lv], v["id"])
             for a, b in zip(bt, lv):
                 self.assertAlmostEqual(a["ret"], b["ret"], places=2)
-            whys |= {r["why"] for r in bt}
+            out[v["id"]] = bt
+        return out
+
+    def make_go(self):
+        g = VL.GoPaper(CFG, log=lambda m: None, state_file=os.path.join(self.tmp, "gst.json"),
+                       trades_file=os.path.join(self.tmp, "gtr.jsonl"), signals_file=os.path.join(self.tmp, "gsg.jsonl"),
+                       sender=self.sent.append)
+        g.start_day(D0)
+        return g
+
+    def test_go_replay_matches_backtest(self):
+        """B: 가는 차트 5종목 (5점) + 죽는 차트 2종목 하루를 실시간처럼 -> 10:00 에 거래대금 큰 3종목만 가상 매수 (동시 3),
+        청산까지 백테스트 (go_backtest.entry + vw_backtest.run) 와 같음"""
+        full = {f"G{s}": go_day(s, vol=60000.0 + s * 1000) for s in range(1, 6)}
+        full.update({f"D{s}": go_day(s, going=False) for s in (1, 2)})
+        pb = ReplayPB(full)
+        go = self.make_go()
+        L = self.live(pb, go)
+        L.cands = {tk: dict(gap=20.0, pc=1.0) for tk in full}
+        self.replay(L, pb)
+        G, v = go.G, CFG["go"]["variants"][0]
+        X = [GB.entry(D0, tk, *GC.split_pre(df, W), 20.0, W, G) for tk, df in full.items()]
+        self.assertEqual(sorted(x["tk"] for x in GB.signals(X, G)), ["G1", "G2", "G3", "G4", "G5"])
+        bt = VB.run(GB.signals(X, G), v, CFG)
+        self.assertEqual([r["tk"] for r in bt], ["G5", "G4", "G3"])               # 거래대금 큰 순서 3개 (동시 3종목)
+        lv = sorted(self.lines("gtr.jsonl"), key=lambda r: (r["t_in"], r["t_out"]))
+        key = lambda r: (r["tk"], f"{pd.Timestamp(r['t_in']).tz_convert(FC.ET_S):%H:%M}", r["why"])
+        self.assertEqual(sorted(map(key, bt)), sorted(map(key, lv)))
+        for a in bt:
+            b = next(r for r in lv if r["tk"] == a["tk"])
+            self.assertAlmostEqual(a["ret"], b["ret"], places=2)
+        self.assertTrue({"tp", "sl"} <= {r["why"] for r in bt}, [r["why"] for r in bt])
+        dec = {r["tk"]: r["decide"]["B"] for r in self.lines("gsg.jsonl")}
+        self.assertEqual(dec, {"G5": "매수", "G4": "매수", "G3": "매수", "G2": "동시 3종목 보유 중", "G1": "동시 3종목 보유 중"})
+        buy = next(m for m in self.sent if m.startswith("🧪 🚀 B 급등 가는 차트 · G5"))
+        self.assertIn("뉴욕 10시 점수 5/5 · 갭 +20%", buy)
+        self.assertIn("✅ 시가 뒤 고점 (29분째)", buy)
+        self.assertIn("B 10시 5점 만점  매수 ", buy)
+        self.assertTrue(buy.splitlines()[-1].startswith("📊 🚀 B 급등 가는 차트 누적: 아직 끝난 거래 없음"))
+        self.assertTrue(any(m.startswith("🧪 🟢 🚀 B 급등 가는 차트 · B 10시 5점 만점 익절 · ") for m in self.sent))
+        end = next(m for m in self.sent if m.startswith("🧪 🚀 B 급등 가는 차트 모의 결과 · 2026-11-30"))
+        self.assertIn("10시 점검: 감시 7종목 · 5점 5 0점 2 · 매수 조건 맞음 5", end)
+        self.assertIn("B 10시 5점 만점 (+6/-6)\n   오늘 3건", end)
+        u = sum(r["ret"] for r in lv) * 10
+        w = sum(r["ret"] > 0 for r in lv)
+        self.assertIn(f"   누적 1일 · 누적 수익률 {u / 100:+.2f}% (${u:+,.0f}) · 승률 {w / 3 * 100:.0f}% ({w}승 {3 - w}패) · 3건", end)
+        self.assertTrue(any(m.startswith("🧪 📉 A 바닥 반등 모의 결과 · 2026-11-30") for m in self.sent))   # A 요약도 따로
+
+    def test_go_late_start_skips(self):
+        """10:01:30 넘어 시작 (재시작 등) 이면 그날 B 는 안 삼"""
+        full = {"G1": go_day(1)}
+        pb = ReplayPB(full)
+        go = self.make_go()
+        L = self.live(pb, go)
+        L.cands = {"G1": dict(gap=20.0, pc=1.0)}
+        self.replay(L, pb, start=t_of("10:02"), until=t_of("10:05"))
+        self.assertEqual(go.open, [])
+        self.assertTrue(go.note.startswith("10시 점검 못 함 (뉴욕 10:02"))
+
+    def test_replay_matches_backtest_all_variants(self):
+        bt = self.replay_vs_backtest(FOUR)
+        live = self.lines("tr.jsonl")
+        whys = {r["why"] for rows in bt.values() for r in rows}
         self.assertGreaterEqual(len([r for r in live if r["v"] == "①"]), 8)
         self.assertTrue({"tp", "sl", "time"} <= whys, whys)
         blocked = [d for r in self.lines("sg.jsonl") for d in r["decide"].values() if d != "매수"]
