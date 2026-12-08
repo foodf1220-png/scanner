@@ -1,0 +1,20 @@
+# VWAP 2.5σ 양봉 모의매매 (vw_live.py, 실제 주문 없음) - /etc/systemd/system/vw-paper.service
+# 2026-12-08 C자리 모의(cz-paper)를 대신함. 실전(bf-live.service·bot.service·monitor cron)과 따로 돎.
+# 메모리 상한·낮은 우선순위로 실전 프로세스를 방해하지 않게
+[Unit]
+Description=VWAP 2.5 sigma paper trading (vw_live.py, no orders)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/scanner
+Environment=PYTHONIOENCODING=utf-8
+Environment=PYTHONUNBUFFERED=1
+ExecStartPre=-/usr/bin/git -C /home/ubuntu/scanner pull --ff-only
+ExecStart=/home/ubuntu/scanner/.venv/bin/python vw_live.py
+Restart=on-failure
+RestartSec=30
+Nice=10
+MemoryMax=400M
