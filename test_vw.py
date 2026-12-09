@@ -149,11 +149,11 @@ class Core(unittest.TestCase):
     def test_config(self):
         v = CFG["research"]["variants"]
         self.assertEqual([(x["id"], x["name"], x["tp_pct"], x["sl_pct"], x["hold_min"], VC.sigma_of(x, P), x["filter"]["min_sigma_pct"])
-                          for x in v], [("③", "σ 2% 이상만", 6, 6, 60, 2.5, 2.0)])
+                          for x in v], [("③", "σ 2% 이상만", 3, 6, 60, 2.5, 2.0)])          # 12/09 사용자: 익절 +3
         self.assertEqual(CFG["title"], "📉 A 바닥 반등")
         g = CFG["go"]
         self.assertEqual((g["enabled"], g["title"], g["variants"]),
-                         (True, "🚀 B 급등 가는 차트", [{"id": "B", "name": "10시 5점 만점", "tp_pct": 6.0, "sl_pct": 6.0, "hold_min": 0}]))
+                         (True, "🚀 B 급등 가는 차트", [{"id": "B", "name": "10시 5점 만점", "tp_pct": 3.0, "sl_pct": 6.0, "hold_min": 0}]))
         G = GC.go_cfg(CFG)
         self.assertEqual((G["check_et"], G["score_min"], G["hi_after_min"], G["above_vwap_pct"], G["range_pos_min"], G["gap_min_pct"],
                           G["min_price"], G["min_dollar_vol"]), ("10:00", 5, 10, 70.0, 0.6, 10.0, 1.0, 1e6))
@@ -296,12 +296,12 @@ class RealConfig(Base):
         self.sig("HIGH", 2.00, "10:31", sigma_pct=3.0)
         self.assertEqual(self.held(), ["③"])
         m = self.sent[-1]
-        self.assertIn("③ σ 2% 이상만  매수 $2.00 → 익절 $2.12 (+6%) / 손절 $1.88 (-6%) · 11:31 시간 청산", m)
+        self.assertIn("③ σ 2% 이상만  매수 $2.00 → 익절 $2.06 (+3%) / 손절 $1.88 (-6%) · 11:31 시간 청산", m)
         self.assertEqual(len([x for x in m.splitlines() if "매수 $" in x]), 1)
-        self.assertEqual(self.R.describe(), "③ +6/-6 60분 · σ 2%↑")
+        self.assertEqual(self.R.describe(), "③ +3/-6 60분 · σ 2%↑")
         self.R.day_end(W["flat"], W, lambda tks, W: {"HIGH": (2.05, "토스")})
         self.assertIn("신호 2건 (2종목) · 가상 매수한 신호 1건", self.sent[-1])
-        self.assertIn("③ σ 2% 이상만 (+6/-6 60분 · σ 2%↑)\n   오늘 1건 1승 0패", self.sent[-1])
+        self.assertIn("③ σ 2% 이상만 (+3/-6 60분 · σ 2%↑)\n   오늘 1건 1승 0패", self.sent[-1])
         self.assertIn("누적 수익률 +0.", self.sent[-1])
 
     def test_time_filter_rule_shared(self):
@@ -496,7 +496,7 @@ class Live(Base):
         self.assertTrue(any(m.startswith("🧪 🟢 🚀 B 급등 가는 차트 · B 10시 5점 만점 익절 · ") for m in self.sent))
         end = next(m for m in self.sent if m.startswith("🧪 🚀 B 급등 가는 차트 모의 결과 · 2026-11-30"))
         self.assertIn("10시 점검: 감시 7종목 · 5점 5 0점 2 · 매수 조건 맞음 5", end)
-        self.assertIn("B 10시 5점 만점 (+6/-6)\n   오늘 3건", end)
+        self.assertIn("B 10시 5점 만점 (+3/-6)\n   오늘 3건", end)
         u = sum(r["ret"] for r in lv) * 10
         w = sum(r["ret"] > 0 for r in lv)
         self.assertIn(f"   누적 1일 · 누적 수익률 {u / 100:+.2f}% (${u:+,.0f}) · 승률 {w / 3 * 100:.0f}% ({w}승 {3 - w}패) · 3건", end)
