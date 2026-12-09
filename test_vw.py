@@ -502,6 +502,18 @@ class Live(Base):
         self.assertIn(f"   누적 1일 · 누적 수익률 {u / 100:+.2f}% (${u:+,.0f}) · 승률 {w / 3 * 100:.0f}% ({w}승 {3 - w}패) · 3건", end)
         self.assertTrue(any(m.startswith("🧪 📉 A 바닥 반등 모의 결과 · 2026-11-30") for m in self.sent))   # A 요약도 따로
 
+    def test_ticker_without_data_does_not_stop_minute(self):
+        """12/08 09:50~09:59 재현: 감시 종목 중 1분봉이 아직 없는 종목 (빈 표) 이 있어도 A 신호·B 10시 점검이 그대로 돎"""
+        full = {"T3": walk_day(3)}
+        first = VB.signals([dict(day=D0, tk="T3", D=VC.day_arrays(full["T3"]), W=W, gap=20.0)], CFG, 2.5)[0]["t"]
+        pb = ReplayPB(full)
+        go = self.make_go()
+        L = self.live(pb, go)
+        L.cands = {"T3": dict(gap=20.0, pc=1.0), "NONE": dict(gap=20.0, pc=1.0)}
+        self.replay(L, pb, until=max(first, t_of("10:00")) + pd.Timedelta(minutes=2))
+        self.assertTrue(any(p["tk"] == "T3" for p in self.R.open) or self.lines("tr.jsonl"))
+        self.assertTrue(go.note.startswith("10시 점검: 감시 2종목"), go.note)
+
     def test_go_late_start_skips(self):
         """10:01:30 넘어 시작 (재시작 등) 이면 그날 B 는 안 삼"""
         full = {"G1": go_day(1)}

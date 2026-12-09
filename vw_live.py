@@ -49,6 +49,12 @@ def _pb():
     return pullback
 
 
+def before(bars, t):
+    """t 전에 끝난 봉만. 데이터 없는 종목은 regular_1m 이 빈 표 (RangeIndex) 를 줘서 서버 pandas 3 에서 시각 비교가
+    TypeError -> 그 분 처리 전체가 멈췄음 (12/08 09:50~09:59, 놓친 신호는 없었음). 빈 표는 그대로 돌려줌"""
+    return bars[bars.index < t] if len(bars) else bars
+
+
 def features(sig, now, nth):
     f = dict(price=float(sig["px"]), nth=nth, et=f"{pd.Timestamp(now).tz_convert(FC.ET_S):%H:%M}",
              bar=f"{pd.Timestamp(sig['t']).tz_convert(FC.ET_S):%H:%M}")
@@ -400,7 +406,7 @@ class VWLive:
         cnt, hits, lines = collections.Counter(), [], []
         for tk in tks:
             bars, pmh = GC.split_pre(data.get(tk), W)
-            s = GC.score(bars[bars.index < cur], pmh, G, W)
+            s = GC.score(before(bars, cur), pmh, G, W)
             why = GC.passes(s, self.cands[tk]["gap"], G)
             if s:
                 cnt[s["score"]] += 1
@@ -449,8 +455,7 @@ class VWLive:
         fresh = pd.Timedelta(seconds=float(self.c.get("fresh_sec", 90)))
         bars_by, buys, late = {}, [], collections.Counter()
         for tk in tks:
-            bars = FC.regular_1m(data.get(tk), W)
-            bars = bars[bars.index < cur]                              # 끝난 봉만 (진행 중인 봉 제외)
+            bars = before(FC.regular_1m(data.get(tk), W), cur)        # 끝난 봉만 (진행 중인 봉 제외)
             bars_by[tk] = bars
             if tk not in self.cands or bars.empty:
                 continue
@@ -601,7 +606,7 @@ class VWLive:
                     t = (raw.index if raw.index.tz is not None else raw.index.tz_localize("UTC")).tz_convert(FC.ET_S)
                     raw = raw[t.date == d]
                 bars, pmh = GC.split_pre(raw, W)
-                s = GC.score(bars[bars.index < self.go_time(W)], pmh, G, W)
+                s = GC.score(before(bars, self.go_time(W)), pmh, G, W)
                 why = GC.passes(s, self.cands[tk]["gap"], G)
                 hits += why is None
                 if s and s["score"] >= 3:
