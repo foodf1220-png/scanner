@@ -104,7 +104,8 @@ class Core(unittest.TestCase):
         self.assertIsNone(VC.signal_at(D, 32, P, 2.5))                     # 음봉
         red = rows[:33] + [(1.76, 1.76, 1.69, 1.75, 1e5)]
         self.assertIsNone(VC.signal_at(D_of(red), 33, P, 2.5))             # 종가 < 시가
-        self.assertIsNone(VC.signal_at(D_of(rows, "09:00"), 33, P, 2.5))  # 09:33 봉 (09:51 전)
+        self.assertIsNone(VC.signal_at(D_of(rows, "08:50"), 33, P, 2.5))  # 09:23 봉 (09:31 전 - 12/09 부터 개장 직후부터)
+        self.assertIsNotNone(VC.signal_at(D_of(rows, "09:00"), 33, P, 2.5))  # 09:33 봉 (12/08 까지는 09:51 전이라 안 됐음)
         cheap = [(o / 2, h / 2, l / 2, c / 2, v * 2) for o, h, l, c, v in rows]
         self.assertIsNone(VC.signal_at(D_of(cheap), 33, P, 2.5))           # 종가 $0.875 < $1
         thin = [(o, h, l, c, 1e3) for o, h, l, c, v in rows]
@@ -159,7 +160,10 @@ class Core(unittest.TestCase):
                           G["min_price"], G["min_dollar_vol"]), ("10:00", 5, 10, 70.0, 0.6, 10.0, 1.0, 1e6))
         self.assertEqual((P["gap_min_pct"], P["min_price"], P["min_dollar_vol"]), (10.0, 1.0, 1e6))
         self.assertEqual((FC.clk(W["buy_start"]), FC.clk(W["buy_end"]), FC.clk(W["flat"])),
-                         ("09:51ET(23:51KST)", "15:00ET(05:00KST)", "15:58ET(05:58KST)"))
+                         ("09:30ET(23:30KST)", "15:00ET(05:00KST)", "15:58ET(05:58KST)"))     # 12/09 사용자: 한국 22:30~05:00
+        self.assertEqual((P["sig_start_et"], P["sig_end_et"], CFG["buy_start_kst"], CFG["buy_end_kst"]), ("09:31", "15:59", "22:30", "05:00"))
+        Ws = FC.day_windows(pd.Timestamp("2027-06-01").date(), CFG)                 # 서머타임: 22:30 = 개장, 05:00 = 마감 -> 마감 2분 전
+        self.assertEqual((FC.clk(Ws["buy_start"]), FC.clk(Ws["buy_end"])), ("09:30ET(22:30KST)", "15:58ET(04:58KST)"))
         We = FC.day_windows(pd.Timestamp("2026-11-27").date(), CFG)                  # 조기 폐장 13:00
         self.assertEqual((FC.clk(We["buy_end"]), FC.clk(We["flat"])), ("12:58ET(02:58KST)", "12:58ET(02:58KST)"))
         self.assertEqual((A["capital"], A["trade_usd"], A["max_positions"], A["max_entries_per_ticker"], A["day_stop_pct"],
