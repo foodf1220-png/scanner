@@ -6,6 +6,9 @@ import shutil
 import tempfile
 import unittest
 
+import numpy as np
+import pandas as pd
+
 import bf_core as BC
 import bf_live as BL
 import fl_core as FC
@@ -131,6 +134,131 @@ class CloseEntry(unittest.TestCase):
         self.bot.c = dict(self.bot.c, entry_mode="touch")
         self.poll("10:00:10", 2.005)
         self.assertEqual(len(self.queue()), 1)
+
+
+def bars_1m(brk_vol=200.0, base_vol=1000.0, brk="10:00", start="09:30", end="15:40", up_after=None):
+    """가짜 야후 1분봉 (UTC 시각): 거래량 base_vol, 돌파봉만 brk_vol. up_after 시각부터 가격이 올라 익절에 닿음"""
+    idx = pd.date_range(at(start + ":00"), at(end + ":00"), freq="1min", inclusive="left")
+    px = np.full(len(idx), 2.0)
+    if up_after:
+        px[idx >= at(up_after + ":00")] = 2.2
+    df = pd.DataFrame(dict(Open=px, High=px * 1.001, Low=px * 0.999, Close=px, Volume=base_vol), index=idx.tz_convert("UTC"))
+    df.loc[at(brk + ":00").tz_convert("UTC"), "Volume"] = brk_vol
+    return df
+
+
+class VolShadow(unittest.TestCase):
+    """2026-12-10 사용자 '2번 = 기록만': 실전 신호의 돌파봉 거래량 배수 기록 (매매 판단은 안 바뀜)"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        BL.QUEUE = os.path.join(self.tmp, "q.jsonl")
+        BL.VOL_FILE = os.path.join(self.tmp, "vol.jsonl")
+        self.bot = BL.BFLive(CFG)
+        self.bot.research = None
+        self.bot.toss = FakeToss()
+        self.logs = []
+        self.bot.log = lambda m: self.logs.append(m)
+        self.bot.ready = {"KYNB": R()}
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def lines(self, path):
+        if not os.path.exists(path):
+            return []
+        with open(path, encoding="utf-8") as f:
+            return [json.loads(x) for x in f]
+
+    def buy(self):
+        for t, p in (("10:00:10", 2.005), ("10:00:58", 2.012), ("10:01:01", 2.02)):
+            self.bot.toss.prices["KYNB"] = p
+            self.bot.hot(at(t), W)
+
+    def test_config(self):
+        vs = CFG["vol_shadow"]
+        self.assertEqual((vs["enabled"], vs["min_ratio"], vs["lookback"], vs["min_prev"]), (True, 0.4, 20, 5))
+
+    def test_vol_ratio(self):
+        v = [100.0] * 25
+        v[24] = 40.0
+        self.assertAlmostEqual(BC.vol_ratio(v, 24), 0.4)
+        self.assertIsNone(BC.vol_ratio(v, 3))                         # 직전 봉 3개 -> 장 초반 계산 불가
+        self.assertAlmostEqual(BC.vol_ratio(v, 5), 1.0)
+
+    def test_live_signal_unchanged_and_tracked(self):
+        """매수 신호는 그대로 나가고, 돌파봉(10:00) 거래량을 잴 목록에 들어감"""
+        self.buy()
+        q = self.lines(BL.QUEUE)
+        self.assertEqual((len(q), q[0]["strategy"], q[0]["px"]), (1, "BF", 2.02))
+        self.assertEqual(q[0]["t_brk"], FC.iso(at("10:00:00")))
+        self.assertEqual([(p["tk"], p["t_brk"], p["t"]) for p in self.bot.vol_pend],
+                         [("KYNB", FC.iso(at("10:00:00")), FC.iso(at("10:01:00")))])
+
+    def test_paper_signal_not_tracked(self):
+        self.bot.emit("ABC", R(), 15.0, at("10:01:01"), paper=True, W=W)
+        self.assertEqual(self.bot.vol_pend, [])
+
+    def test_low_volume_logged_as_would_block(self):
+        self.buy()
+        self.bot.vol_check({"KYNB": bars_1m(brk_vol=200.0, end="10:01")}, at("10:01:05"), W)
+        rec = self.lines(BL.VOL_FILE)
+        self.assertEqual((len(rec), rec[0]["kind"], rec[0]["ratio"], rec[0]["block"]), (1, "live", 0.2, True))
+        self.assertTrue(any("0.20배" in m and "안 샀을 신호" in m for m in self.logs))
+        self.assertEqual(self.bot.vol_pend, [])
+        self.assertEqual(len(self.lines(BL.QUEUE)), 1)                 # 기록만: 신호 파일엔 매수 신호 하나 그대로
+
+    def test_enough_volume_passes(self):
+        self.buy()
+        self.bot.vol_check({"KYNB": bars_1m(brk_vol=1500.0, end="10:01")}, at("10:01:05"), W)
+        rec = self.lines(BL.VOL_FILE)[0]
+        self.assertEqual((rec["ratio"], rec["block"]), (1.5, False))
+        self.assertTrue(any("필터였어도 삼" in m for m in self.logs))
+
+    def test_waits_until_breakout_bar_done_and_retries(self):
+        self.buy()
+        self.bot.vol_check({"KYNB": bars_1m(end="10:00")}, at("10:00:59"), W)      # 돌파봉이 아직 안 끝남
+        self.assertEqual((len(self.bot.vol_pend), self.lines(BL.VOL_FILE)), (1, []))
+        for t in ("10:01:05", "10:02:05", "10:03:05"):                             # 야후에 10:00 봉이 계속 없음
+            self.bot.vol_check({"KYNB": bars_1m(start="09:30", end="10:00")}, at(t), W)
+        rec = self.lines(BL.VOL_FILE)
+        self.assertEqual((len(rec), rec[0]["ratio"]), (1, None))
+        self.assertEqual(self.bot.vol_pend, [])
+
+    def test_early_breakout_cannot_measure(self):
+        self.bot.vol_pend = [dict(day=D, tk="KYNB", t=FC.iso(at("09:34:00")), t_brk=FC.iso(at("09:33:00")), px=2.0)]
+        self.bot.vol_check({"KYNB": bars_1m(brk="09:33", end="09:34")}, at("09:34:05"), W)
+        rec = self.lines(BL.VOL_FILE)[0]
+        self.assertEqual((rec["ratio"], rec["block"]), (None, False))
+        self.assertTrue(any("계산 불가" in m for m in self.logs))
+
+    def test_day_end_review_sends_summary(self):
+        self.buy()
+        self.bot.vol_check({"KYNB": bars_1m(brk_vol=200.0, end="10:01")}, at("10:01:05"), W)
+        full = bars_1m(brk_vol=200.0, up_after="10:30")
+
+        class PB:
+            @staticmethod
+            def download(tks, **kw):
+                return {"KYNB": full}
+        orig = BL._pb
+        BL._pb = lambda: PB
+        try:
+            self.bot.vol_review(W)
+        finally:
+            BL._pb = orig
+        fin = [x for x in self.lines(BL.VOL_FILE) if x["kind"] == "final"]
+        self.assertEqual((len(fin), fin[0]["ratio_live"], fin[0]["ratio_final"], fin[0]["block"], fin[0]["why"]),
+                         (1, 0.2, 0.2, True, "익절"))
+        msg = [x for x in self.lines(BL.QUEUE) if x["strategy"] == "BF_PAPER_RESULT"]
+        self.assertEqual(len(msg), 1)
+        self.assertIn("KYNB", msg[0]["text"])
+        self.assertIn("0.20배 ❌ 안 샀을 것", msg[0]["text"])
+        self.assertIn("걸렀을 것 1건", msg[0]["text"])
+
+    def test_day_end_no_signal_no_message(self):
+        self.bot.vol_review(W)
+        self.assertEqual(self.lines(BL.QUEUE), [])
 
 
 if __name__ == "__main__":

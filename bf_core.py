@@ -267,6 +267,15 @@ def passes(rec, keys):
     return all(rec["flags"][k] for k in keys if FILTERS[k][1])
 
 
+def vol_ratio(vol, j, n=20, min_prev=5):
+    """돌파봉(j) 거래량 / 직전 n개 1분봉 평균 거래량. 직전 봉이 min_prev 개 미만이거나 평균 0 이면 None (장 초반 등)
+    2026-12-10 실전 조건 29일 백테스트: 0.32배 이하 돌파는 대부분 실패, 0.6배 이상은 승률 80% (bf_config vol_shadow)"""
+    prev = np.asarray(vol[max(0, j - n):j], float)
+    if len(prev) < min_prev or not np.nanmean(prev) > 0:
+        return None
+    return float(vol[j]) / float(np.nanmean(prev))
+
+
 def sim_signal(F, rec, cfg, W, tp, sl, amb="cons", max_hold=None, tp_market=False):
     """신호 하나만 (계좌 한도 없이). 진입 봉은 종가로만 손익절 판단, 다음 봉부터 고가·저가 (같은 봉 둘 다면 amb)
     max_hold(분): 진입 후 그 시간이 지난 첫 봉 시가에 시장가 청산 (None 이면 cfg max_hold_min, 0 이면 끔)

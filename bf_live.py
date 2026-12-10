@@ -14,6 +14,8 @@ bf_live.py - Bull Flag V2 실시간 신호 (서버 bf-live.service, 평일 뉴�
 [모의] paper_price_ranges (예 $10~20) 돌파는 strategy=BF_PAPER 로만 기록 (bot.py 가 받지 않음 = 주문 없음).
        장 끝나면 그날 모의 신호를 백테스트와 같은 방식(bf_core.sim_signal)으로 채점 -> state/bf_paper_results.jsonl,
        요약은 strategy=BF_PAPER_RESULT 로 신호 파일에 남겨 bot.py 가 텔레그램으로 보냄
+[거래량 기록] vol_shadow.enabled (2026-12-10~, 기록만 · 매매 판단은 그대로): 실전 신호마다 돌파봉 거래량 / 직전 20봉 평균을
+       돌파봉 마감 약 5초 뒤 1분 갱신 때 재서 로그 + state/bf_vol_shadow.jsonl. 장 끝나면 다시 재고 채점해 실전 텔레그램 요약
 [연구] research.enabled 면 bf_research.Research 가 가상 매매 (주문 없음): 실전 신호(BF) + 실전 범위 밖이지만
        research.price_ranges 안의 돌파(strategy=BF_RESEARCH, bot.py 가 받지 않음)
        -> 🧪 모의매매 텔레그램(알림설정.json)으로 가상 매수·청산·장 마감 요약
@@ -38,6 +40,7 @@ from toss_quote import TossQuote
 
 QUEUE = os.path.join(FC.STATE_DIR, "fl_signal_queue.jsonl")
 PAPER_FILE = os.path.join(FC.STATE_DIR, "bf_paper_results.jsonl")
+VOL_FILE = os.path.join(FC.STATE_DIR, "bf_vol_shadow.jsonl")
 FLOAT_FILE = os.path.join(FC.HERE, "cache", "bf_float.json")
 SCAN_SEC, HOT_SEC, TOSS_HOT_SEC = 120, 5, 2       # 돌파 확인: 야후 5초 / 토스 실시간 2초
 
@@ -79,6 +82,7 @@ class BFLive:
         self.rsch = self.research.ranges if self.research else []     # 연구판 모의만 보는 진입가 범위 (실전 밖 포함)
         self.loop_n = 0
         self._qqq = None                                               # (받은 시각, QQQ 정규장 1분봉) - 연구판 시장 필터
+        self.vol_pend = []                                             # 거래량 기록: 돌파봉 거래량을 아직 안 잰 실전 신호
 
     @staticmethod
     def rng_text(rs):
@@ -217,6 +221,53 @@ class BFLive:
         if set(ready) != set(self.ready):
             self.log(f"매수 대기(READY) {len(ready)}: " + ", ".join(f"{tk} 기준가 ${r['trigger']:.4g}" for tk, r in ready.items()))
         self.ready = ready
+        if self.vol_pend:
+            try:
+                self.vol_check(data, now, W)
+            except Exception as e:
+                self.log(f"[거래량 기록] 오류 (매매와 무관): {type(e).__name__}: {e}")
+
+    def vol_cfg(self):
+        vs = dict(enabled=False, min_ratio=0.4, lookback=20, min_prev=5)
+        vs.update(self.c.get("vol_shadow") or {})
+        return vs
+
+    def vol_write(self, rec):
+        os.makedirs(os.path.dirname(VOL_FILE), exist_ok=True)
+        with open(VOL_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    def vol_check(self, data, now, W):
+        """1분 갱신 때 받은 1분봉으로 실전 신호의 돌파봉 거래량 배수를 잼 (기록만). 돌파봉이 끝나기 전이면 다음 갱신에,
+        야후 1분봉에 돌파봉이 3번 연속 없으면 '없음'으로 기록"""
+        vs, keep = self.vol_cfg(), []
+        for p in self.vol_pend:
+            tb = pd.Timestamp(p["t_brk"]).tz_convert(FC.ET_S)
+            if tb + MIN > now - pd.Timedelta(seconds=3):
+                keep.append(p)
+                continue
+            bars = regular_1m(data.get(p["tk"]), W)
+            j = int(bars.index.searchsorted(tb)) if not bars.empty else 0
+            if bars.empty or j >= len(bars) or bars.index[j] != tb:
+                p["tries"] = p.get("tries", 0) + 1
+                if p["tries"] < 3:
+                    keep.append(p)
+                else:
+                    self.vol_write(dict(p, kind="live", ratio=None, t_meas=iso(now), note="야후 1분봉에 돌파봉 없음"))
+                    self.log(f"📊 [거래량 기록] {p['tk']} 돌파봉 거래량 못 잼 (야후 1분봉에 {tb:%H:%M} 봉 없음)")
+                continue
+            vol = bars["Volume"].to_numpy(float)
+            r = BC.vol_ratio(vol, j, int(vs["lookback"]), int(vs["min_prev"]))
+            mr = float(vs["min_ratio"])
+            self.vol_write(dict(p, kind="live", ratio=None if r is None else round(r, 3), vol=float(vol[j]),
+                                n_prev=int(min(j, vs["lookback"])), t_meas=iso(now), block=bool(r is not None and r < mr)))
+            if r is None:
+                self.log(f"📊 [거래량 기록] {p['tk']} 돌파봉 거래량 계산 불가 (장 초반, 직전 봉 {j}개) - 필터였어도 통과 (기록만)")
+            else:
+                self.log(f"📊 [거래량 기록] {p['tk']} 돌파봉 거래량 {r:.2f}배 (직전 {min(j, int(vs['lookback']))}봉 평균 대비) → "
+                         + (f"기준 {mr:g}배 미만: 필터였다면 안 샀을 신호" if r < mr else f"기준 {mr:g}배 이상: 필터였어도 삼")
+                         + " (기록만 · 매매는 그대로)")
+        self.vol_pend = keep
 
     def hot(self, now, W):
         """2초(토스)·5초(야후)마다 READY 종목 현재가 확인 (깃대마다 1번). entry_mode:
@@ -274,7 +325,7 @@ class BFLive:
             self.log(f"{tk} 가짜 돌파: 기준가 ${T:.4g} 를 넘었다가 봉 마감 ${w['last']:.4g} (기준가 아래) - 안 삼")
             return
         self.decide(tk, w["R"], p, src, now, W, float(self.c.get("close_chase_pct", 1.5)),
-                    extra=dict(entry_mode="close", close_px=round(w["last"], 6)), note=f"종가 확인 ${w['last']:.4g}")
+                    extra=dict(entry_mode="close", close_px=round(w["last"], 6), t_brk=iso(w["min"])), note=f"종가 확인 ${w['last']:.4g}")
 
     def decide(self, tk, R, p, src, now, W, chase_pct, extra=None, note=""):
         """돌파 확정 뒤 공통 확인: 추격 한도, 진입가 범위, 현재가 > 9EMA > VWAP -> 신호"""
@@ -331,6 +382,8 @@ class BFLive:
         os.makedirs(os.path.dirname(QUEUE), exist_ok=True)
         with open(QUEUE, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        if strat == "BF" and self.vol_cfg()["enabled"]:               # 거래량 기록 (실전 신호만, 기록만)
+            self.vol_pend.append(dict(day=rec["t"][:10], tk=tk, t=rec["t"], t_brk=rec.get("t_brk") or rec["t"], px=rec["px"]))
         if self.research and not paper:                            # 연구판 가상 매매 (실전 신호 기록 뒤, 실패해도 실전과 무관)
             try:
                 W = W or day_windows(now.date(), self.c)
@@ -389,12 +442,20 @@ class BFLive:
                     except Exception as e:
                         self.log(f"[연구] 장 마감 정리 오류: {type(e).__name__}: {e}")
                         traceback.print_exc()
-                if self.paper:
+                vol_on = self.vol_cfg()["enabled"]
+                if self.paper or vol_on:
                     time.sleep(75)                                 # 청산 시각 1분봉까지 받은 뒤 채점
+                if self.paper:
                     try:
                         self.paper_review(W)
                     except Exception as e:
                         self.log(f"모의 채점 오류: {type(e).__name__}: {e}")
+                        traceback.print_exc()
+                if vol_on:
+                    try:
+                        self.vol_review(W)
+                    except Exception as e:
+                        self.log(f"[거래량 기록] 장 마감 정리 오류: {type(e).__name__}: {e}")
                         traceback.print_exc()
                 break
             bar = (now - pd.Timedelta(seconds=5)).floor("min")
@@ -465,6 +526,80 @@ class BFLive:
                          f"{r['net_pct']:+.1f}% ({r['hold_min']}분, 최대 +{r['mfe_pct']:.1f}%)")
         allr = list(hist.values())
         lines.append(f"누적 {len(allr)}건 ({len({x['day'] for x in allr})}일): {k(allr)} (비용 반영, 백테스트와 같은 채점)")
+        text = "\n".join(lines)
+        self.log(text.replace("<b>", "").replace("</b>", ""))
+        now = now_et()
+        with open(QUEUE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(dict(strategy="BF_PAPER_RESULT", tk="-", day=d, t=iso(now), t_detect=iso(now), text=text),
+                               ensure_ascii=False) + "\n")
+
+    def vol_review(self, W):
+        """장 마감 뒤: 오늘 실전 신호(BF)마다 다 받은 1분봉으로 돌파봉 거래량을 다시 재고 백테스트 방식(토스 수수료 0.1%,
+        익절 시장가)으로 채점 -> state/bf_vol_shadow.jsonl (kind final) + 실전 텔레그램 요약 (BF_PAPER_RESULT, bot.py 가 보냄).
+        '필터였다면 안 샀을 신호' 판정은 장중에 잰 값(kind live, 실제로 거른다면 보이는 값), 없으면 장 끝 값"""
+        vs = self.vol_cfg()
+        mr = float(vs["min_ratio"])
+        d = str(W["open"].date())
+        def read(path):
+            out = []
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as f:
+                    for line in f:
+                        try:
+                            out.append(json.loads(line))
+                        except Exception:
+                            continue
+            return out
+        sigs = [s for s in read(QUEUE) if s.get("strategy") == "BF" and str(s.get("t", ""))[:10] == d]
+        hist = read(VOL_FILE)
+        live = {(x["tk"], x["t"]): x for x in hist if x.get("kind") == "live"}
+        if not sigs:
+            self.log("[거래량 기록] 오늘 실전 신호 없음 - 요약 안 보냄")
+            return
+        data = _pb().download(sorted({s["tk"] for s in sigs}), period="1d", interval="1m", prepost=False)
+        cfgx = dict(self.c, fee_pct=0.1)
+        rows = []
+        for s in sigs:
+            bars = regular_1m(data.get(s["tk"]), W)
+            t = pd.Timestamp(s["t"]).tz_convert(FC.ET_S)
+            tb = pd.Timestamp(s["t_brk"]).tz_convert(FC.ET_S) if s.get("t_brk") else (
+                t - MIN if s.get("entry_mode") == "close" else t)
+            fin, res = None, None
+            if not bars.empty:
+                jb = int(bars.index.searchsorted(tb))
+                if jb < len(bars) and bars.index[jb] == tb:
+                    fin = BC.vol_ratio(bars["Volume"].to_numpy(float), jb, int(vs["lookback"]), int(vs["min_prev"]))
+                j = int(bars.index.searchsorted(t))
+                if j < len(bars) and bars.index[j] == t:
+                    rec = dict(tk=s["tk"], day=d, t=s["t"], j=j, entry_raw=float(s["px"]), trigger=float(s["trigger"]))
+                    res = BC.sim_signal(bars, rec, cfgx, W, self.c["tp_pct"], self.c["sl_pct"], max_hold=self.c["max_hold_min"],
+                                        tp_market=True)
+            lv = live.get((s["tk"], s["t"]))
+            r_live = lv.get("ratio") if lv else None
+            r = r_live if r_live is not None else fin
+            row = dict(day=d, kind="final", tk=s["tk"], t=s["t"], t_brk=iso(tb), px=float(s["px"]), ratio_live=r_live,
+                       ratio_final=None if fin is None else round(fin, 3), ratio=None if r is None else round(r, 3),
+                       block=bool(r is not None and r < mr), why=res["why"] if res else None,
+                       net_pct=round(res["net_pct"], 2) if res else None)
+            rows.append(row)
+            self.vol_write(row)
+        fin_all = {(x["tk"], x["t"]): x for x in hist if x.get("kind") == "final"}
+        fin_all.update({(x["tk"], x["t"]): x for x in rows})
+        allr = [x for x in fin_all.values() if x.get("net_pct") is not None]
+        avg = lambda xs: (f"{len(xs)}건 승률 {sum(x['net_pct'] > 0 for x in xs) / len(xs) * 100:.0f}% · "
+                          f"평균 {sum(x['net_pct'] for x in xs) / len(xs):+.2f}%") if xs else "0건"
+        nb = sum(x["block"] for x in rows)
+        lines = [f"📊 <b>돌파 거래량 기록</b> (기록만 · 매매는 그대로) · {d}",
+                 f"오늘 실전 신호 {len(rows)}건 중 돌파봉 거래량 {mr:g}배 미만 {nb}건 (= 거래량 필터였다면 안 샀을 신호)"]
+        for x in rows:
+            rr = "계산 불가(장 초반)" if x["ratio"] is None else f"{x['ratio']:.2f}배"
+            if x["ratio_live"] is not None and x["ratio_final"] is not None and abs(x["ratio_final"] - x["ratio_live"]) > 0.2 * max(x["ratio_live"], 0.05):
+                rr += f"(장 끝 {x['ratio_final']:.2f})"
+            out = f"{x['why']} {x['net_pct']:+.1f}%" if x["net_pct"] is not None else "채점 불가"
+            lines.append(f"· {pd.Timestamp(x['t']).tz_convert(FC.ET_S):%H:%M} {x['tk']} ${x['px']:.2f} 거래량 {rr} "
+                         f"{'❌ 안 샀을 것' if x['block'] else '✅ 통과'} → {out}")
+        lines.append(f"누적 ({len({x['day'] for x in allr})}일, 백테스트 방식 채점): 통과 {avg([x for x in allr if not x['block']])} / "
+                     f"걸렀을 것 {avg([x for x in allr if x['block']])}")
         text = "\n".join(lines)
         self.log(text.replace("<b>", "").replace("</b>", ""))
         now = now_et()
