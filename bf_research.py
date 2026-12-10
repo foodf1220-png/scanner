@@ -17,6 +17,8 @@ bf_live 의 Bull Flag 돌파 신호(실전 범위 BF + 범위 밖 BF_RESEARCH)�
 비용: 수수료 편도 research.fee_pct (토스 0.1%)
 알림: 🧪 모의매매 텔레그램 - 환경변수 PAPER_TELEGRAM_TOKEN / PAPER_TELEGRAM_CHAT_ID, 없으면 알림설정.json
       (실전 봇 TELEGRAM_TOKEN 은 쓰지 않음 -> 실전 채팅과 섞이지 않음)
+      research.brief (2026-12-10 사용자: '결과 나오면 익절·손절·승률만'): 매수는 두 줄, 청산·장 마감은 익절·손절 건수와 승률만
+      research.title: 알림 맨 앞 이름 (없으면 버전 이름)
 기록: state/research_state.json (열린 가상 포지션·오늘 신호, 재시작해도 이어감)
       state/research_trades.jsonl (끝난 거래 + 신호 특징), state/research_signals.jsonl (모든 신호의 특징·버전별 결정)
       -> 나중에 "이기는 신호" 필터(메타 라벨링)를 학습할 재료
@@ -77,6 +79,8 @@ class Research:
         self.log, self.dry = log, dry
         self.state_file, self.trades_file, self.signals_file = state_file, trades_file, signals_file
         self.sender = sender
+        self.brief = bool(r.get("brief"))
+        self.title = r.get("title") or (self.variants[0]["name"] if len(self.variants) == 1 else "연구판")
         self.day = None
         self.open, self.nth, self.signals = [], {}, []
         self.last_tick = 0.0
@@ -207,6 +211,14 @@ class Research:
         if not bought:                                     # 아무 버전도 안 산 신호: 알림 없이 기록만
             self.log(f"[연구] {tk} 신호 - 가상 매수 없음 ({'; '.join(lines_v)})")
             return
+        if self.brief:
+            lines = [f"🧪 {self.title} · {tk} 가상 매수 {money(E)}"]
+            for v in bought:
+                p = next(q for q in reversed(self.open) if q["v"] == v["id"] and q["tk"] == tk)
+                lines.append((f"{self.label(v)}: " if len(self.variants) > 1 else "")
+                             + f"익절 {money(p['TP'])} (+{v['tp_pct']:g}%) / 손절 {money(p['SL'])} (-{v['sl_pct']:g}%)")
+            self.send("\n".join(lines))
+            return
         where = "실전 범위" if f["live"] else "실전 범위 밖"
         nth = f"오늘 {n}번째" + (" (재진입)" if n >= 2 else "")
         info = [f"상승률 {f['chg']:+.0f}%" if f["chg"] is not None else None, f"뉴욕 {f['et']}",
@@ -265,6 +277,9 @@ class Research:
                 done.append(self.close(p, slip(px), "time", now))
         if done:
             self.save()
+            if self.brief:
+                self.send(self.brief_exit(done))
+                return
             lines = []
             for r in done:
                 icon = "🟢" if r["ret"] > 0 else "🔴"
@@ -292,6 +307,30 @@ class Research:
         tot = sum(r["ret"] for r in rows)
         return (f"{len(rows)}건 {w}승 {len(rows) - w}패 (승률 {w / len(rows) * 100:.0f}%) "
                 f"평균 {tot / len(rows):+.2f}% · 합계 {tot:+.2f}%")
+
+    @staticmethod
+    def tally(rows):
+        """익절·손절 건수와 승률만 (brief). 익절·손절이 아닌 청산(05:30 정리 등)은 있을 때만 따로 표시, 승률엔 포함"""
+        if not rows:
+            return "매매 없음"
+        tp = sum(r["why"] == "tp" for r in rows)
+        sl = sum(r["why"] == "sl" for r in rows)
+        etc = len(rows) - tp - sl
+        w = sum(r["ret"] > 0 for r in rows)
+        return f"익절 {tp} · 손절 {sl}" + (f" · 마감 정리 {etc}" if etc else "") + f" · 승률 {w / len(rows) * 100:.0f}%"
+
+    def brief_exit(self, done):
+        hist = self.history()
+        lines = []
+        for r in done:
+            what = {"tp": "익절 🟢", "sl": "손절 🔴"}.get(r["why"], f"{WHY_KO[r['why']]} {'🟢' if r['ret'] > 0 else '🔴'}")
+            lines.append(f"🧪 {self.title} · {r['tk']} {what}"
+                         + (f" ({self.label(dict(id=r['v'], name=r['name']))})" if len(self.variants) > 1 else ""))
+        for v in self.variants:
+            if any(r["v"] == v["id"] for r in done):
+                lines.append((f"{self.label(v)} " if len(self.variants) > 1 else "")
+                             + "누적 " + self.tally([h for h in hist if h["v"] == v["id"]]))
+        return "\n".join(lines)
 
     @staticmethod
     def short(rows):
@@ -323,6 +362,17 @@ class Research:
         hist = self.history()
         today = [r for r in hist if r["day"] == self.day]
         days = sorted({r["day"] for r in hist})
+        if self.brief:
+            lines = [f"🧪 {self.title} 결과 · {self.day[5:].replace('-', '/')}"]
+            for v in self.variants:
+                a = [r for r in hist if r["v"] == v["id"]]
+                t = [r for r in today if r["v"] == v["id"]]
+                if len(self.variants) > 1:
+                    lines.append(self.label(v))
+                lines.append(f"오늘 {self.tally(t)}")
+                lines.append(f"누적 {self.tally(a)}" + (f" ({min(r['day'] for r in a)[5:].replace('-', '/')}부터)" if a else ""))
+            self.send("\n".join(lines))
+            return
         n_live = sum(1 for s in self.signals if s.get("live"))
         single = len(self.variants) == 1
         title = self.variants[0]["name"] if single else "연구판"

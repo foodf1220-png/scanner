@@ -19,6 +19,7 @@ bf_live.py - Bull Flag V2 실시간 신호 (서버 bf-live.service, 평일 뉴�
 [연구] research.enabled 면 bf_research.Research 가 가상 매매 (주문 없음): 실전 신호(BF) + 실전 범위 밖이지만
        research.price_ranges 안의 돌파(strategy=BF_RESEARCH, bot.py 가 받지 않음)
        -> 🧪 모의매매 텔레그램(알림설정.json)으로 가상 매수·청산·장 마감 요약
+       2026-12-10~: 🔥 실전매매 공격형 = 실전 신호만 (price_ranges []) 익절 +15 / 손절 -4, 알림은 익절·손절·승률만
 [실행] python bf_live.py          실시간 (서비스)
        python bf_live.py --check  최근 장으로 한 번 검색만 (신호 안 씀)
 """

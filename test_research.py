@@ -304,6 +304,74 @@ class LiveHook(unittest.TestCase):
         self.assertEqual(self.bot.research.open, [])
 
 
+LIVE_CFG = BC.load_config()                                            # bf_config 그대로 (2026-12-10~ 🔥 실전매매 공격형)
+
+
+class Aggressive(Base):
+    """2026-12-10 사용자: 실전은 +5/-5 그대로, 같은 실전 신호를 +15/-4 로 가상 매매 · '실전매매 공격형' · 결과는 익절·손절·승률만"""
+
+    def make(self, cfg=LIVE_CFG, state="st.json"):
+        return super().make(cfg, state)
+
+    def test_config(self):
+        r = LIVE_CFG["research"]
+        self.assertEqual((r["enabled"], r["title"], r["brief"], r["price_ranges"], r["fee_pct"]),
+                         (True, "🔥 실전매매 공격형", True, [], 0.1))
+        self.assertEqual([(v["name"], v["tp_pct"], v["sl_pct"], v["filter"]) for v in r["variants"]],
+                         [("실전매매 공격형", 15.0, 4.0, {})])
+        self.assertEqual((LIVE_CFG["tp_pct"], LIVE_CFG["sl_pct"], LIVE_CFG["entry_mode"]), (5.0, 5.0, "touch"))   # 실전은 그대로
+
+    def test_buy_message_two_lines(self):
+        self.sig("KYNB", 2.00, "10:00")
+        p = self.R.open[0]
+        self.assertAlmostEqual(p["E"], 2.004)
+        self.assertEqual((p["TP"], p["SL"]), (FC.round_near(2.004 * 1.15), FC.round_near(2.004 * 0.96)))
+        self.assertEqual(self.sent[-1], f"🧪 🔥 실전매매 공격형 · KYNB 가상 매수 $2.00\n"
+                                        f"익절 {FC.money(p['TP'])} (+15%) / 손절 {FC.money(p['SL'])} (-4%)")
+
+    def test_holds_past_5pct_then_takes_15(self):
+        self.sig("KYNB", 2.00, "10:00")
+        self.px["KYNB"] = 2.12                                          # +6%: 실전(+5)이면 익절, 공격형은 보유
+        self.tick("10:05")
+        self.assertEqual(len(self.R.open), 1)
+        self.px["KYNB"] = 2.31
+        self.tick("10:30")
+        self.assertEqual(self.sent[-1], "🧪 🔥 실전매매 공격형 · KYNB 익절 🟢\n누적 익절 1 · 손절 0 · 승률 100%")
+
+    def test_stop_at_minus_4_and_counts(self):
+        self.sig("AAA", 2.00, "10:00")
+        self.px["AAA"] = 1.93                                           # -3.7%: 아직
+        self.tick("10:05")
+        self.assertEqual(len(self.R.open), 1)
+        self.px["AAA"] = 1.92
+        self.tick("10:06")
+        self.assertEqual(self.sent[-1], "🧪 🔥 실전매매 공격형 · AAA 손절 🔴\n누적 익절 0 · 손절 1 · 승률 0%")
+        self.assertEqual(self.lines("tr.jsonl")[0]["why"], "sl")
+
+    def test_day_end_only_tp_sl_winrate(self):
+        self.sig("WIN", 2.00, "10:00")
+        self.sig("LOSE", 2.50, "10:01")
+        self.sig("HOLD", 12.0, "10:02")
+        self.px.update(WIN=2.31, LOSE=2.39, HOLD=12.3)
+        self.tick("11:00")
+        self.R.day_end(W["flat"], W, self.quote)                       # HOLD 는 05:30 그 가격으로 정리 (+2.5% 쯤)
+        self.assertEqual(self.sent[-1], "🧪 🔥 실전매매 공격형 결과 · 11/30\n"
+                                        "오늘 익절 1 · 손절 1 · 마감 정리 1 · 승률 67%\n"
+                                        "누적 익절 1 · 손절 1 · 마감 정리 1 · 승률 67% (11/30부터)")
+
+    def test_day_end_no_trades(self):
+        self.R.day_end(W["flat"], W, self.quote)
+        self.assertEqual(self.sent[-1], "🧪 🔥 실전매매 공격형 결과 · 11/30\n오늘 매매 없음\n누적 매매 없음")
+
+    def test_live_signals_only(self):
+        """실전 범위 밖 신호(BF_RESEARCH)는 안 생김: price_ranges [] -> bf_live 가 연구 전용 범위를 안 봄"""
+        import bf_live as BL
+        bot = BL.BFLive(LIVE_CFG)
+        self.assertIsNotNone(bot.research)
+        self.assertEqual(bot.rsch, [])
+        self.assertIn("실전매매 공격형 +15/-4", bot.research.describe())
+
+
 class QQQ(unittest.TestCase):
     def setUp(self):
         import bf_live as BL
