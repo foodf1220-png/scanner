@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
-"""bf_live 종가 확인 매수(entry_mode close) 시험 (python test_bf_live.py) - 가짜 토스 시세, 가짜 시각"""
+"""bf_live 돌파 매수 시험 (python test_bf_live.py) - 가짜 토스 시세, 가짜 시각
+실전 = touch (2026-12-10~ 사용자 지정, 넘는 순간 +0.5% 이내). close(종가 확인) 시험은 close 로 고정해서 그대로 둠"""
 import json
 import os
 import shutil
@@ -38,11 +39,15 @@ def R(T=2.0, key="k1"):
                 retr=30.0, pb=[1, 2], chg=20.0, rvol=5.0, dollar=2e6)
 
 
-class CloseEntry(unittest.TestCase):
+class Harness:
+    MODE = None                                                        # None = bf_config 그대로 (실전 설정)
+
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         BL.QUEUE = os.path.join(self.tmp, "q.jsonl")
         self.bot = BL.BFLive(CFG)
+        if self.MODE:
+            self.bot.c = dict(self.bot.c, entry_mode=self.MODE)
         self.bot.research = None
         self.bot.toss = FakeToss()
         self.bot.log = lambda m: self.logs.append(m)
@@ -62,8 +67,14 @@ class CloseEntry(unittest.TestCase):
         with open(BL.QUEUE, encoding="utf-8") as f:
             return [json.loads(x) for x in f]
 
-    def test_config_is_close_mode(self):
-        self.assertEqual((CFG["entry_mode"], CFG["close_chase_pct"], CFG["tp_pct"], CFG["sl_pct"]), ("close", 1.5, 5.0, 5.0))
+
+class CloseEntry(Harness, unittest.TestCase):
+    MODE = "close"                                                     # 종가 확인 방식 (12/03~12/09 실전, 되돌릴 때 대비)
+
+    def test_config_is_touch_mode(self):
+        """12/10 사용자 '돌파 순간 매수로 바꿔서 실전 매매 해보자'"""
+        self.assertEqual((CFG["entry_mode"], CFG["max_chase_pct"], CFG["tp_pct"], CFG["sl_pct"]), ("touch", 0.5, 5.0, 5.0))
+        self.assertEqual(CFG["close_chase_pct"], 1.5)                                  # close 로 되돌릴 때 값
         self.assertEqual((CFG["pb_min_bars"], CFG["pb_max_bars"]), (1, 5))
         self.assertEqual(FC.clk(W["buy_start"]), "09:30ET(23:30KST)")                # 한국 22:30 = 겨울엔 개장 전 -> 개장부터
         self.assertEqual(FC.clk(W["buy_end"]), "15:00ET(05:00KST)")                  # 12/09 사용자: 22:30~05:00
@@ -136,6 +147,39 @@ class CloseEntry(unittest.TestCase):
         self.assertEqual(len(self.queue()), 1)
 
 
+class TouchEntry(Harness, unittest.TestCase):
+    """실전 설정 그대로 (touch): 기준가를 넘는 순간 그 가격으로 매수, 기준가 +0.5% 넘으면 추격 안 함"""
+
+    def test_buys_at_touch(self):
+        self.poll("10:00:10", 1.999)
+        self.assertEqual(self.queue(), [])
+        self.poll("10:00:12", 2.008)                                   # 기준가 $2 를 넘는 순간 (+0.4%) -> 바로 매수
+        q = self.queue()
+        self.assertEqual((len(q), q[0]["strategy"], q[0]["px"], q[0]["entry_mode"], q[0]["t"]),
+                         (1, "BF", 2.008, "touch", FC.iso(at("10:00:00"))))
+        self.assertNotIn("close_px", q[0])
+        self.assertNotIn("KYNB", self.bot.ready)
+        self.assertIn("k1", self.bot.fired)
+        self.poll("10:00:20", 2.009)                                   # 깃대마다 1번
+        self.assertEqual(len(self.queue()), 1)
+
+    def test_touch_chase_limit(self):
+        self.poll("10:00:12", 2.012)                                   # 기준가 +0.6% -> 추격 안 함, 이 깃대는 끝
+        self.assertEqual(self.queue(), [])
+        self.assertTrue(any("기준가 +0.5% 초과" in m for m in self.logs))
+        self.assertIn("k1", self.bot.fired)
+
+    def test_touch_ema_vwap_and_buy_end(self):
+        self.bot.ready = {"KYNB": dict(R(), ema=2.05)}                 # 9EMA 가 현재가 위
+        self.poll("10:00:12", 2.005)
+        self.assertEqual(self.queue(), [])
+        self.bot.ready = {"KYNB": R(key="k2")}
+        self.poll("15:00:02", 2.005)                                   # 한국 05:00 넘음
+        self.assertEqual(self.queue(), [])
+        self.poll("14:59:50", 2.005)
+        self.assertEqual(len(self.queue()), 1)
+
+
 def bars_1m(brk_vol=200.0, base_vol=1000.0, brk="10:00", start="09:30", end="15:40", up_after=None):
     """가짜 야후 1분봉 (UTC 시각): 거래량 base_vol, 돌파봉만 brk_vol. up_after 시각부터 가격이 올라 익절에 닿음"""
     idx = pd.date_range(at(start + ":00"), at(end + ":00"), freq="1min", inclusive="left")
@@ -155,6 +199,7 @@ class VolShadow(unittest.TestCase):
         BL.QUEUE = os.path.join(self.tmp, "q.jsonl")
         BL.VOL_FILE = os.path.join(self.tmp, "vol.jsonl")
         self.bot = BL.BFLive(CFG)
+        self.bot.c = dict(self.bot.c, entry_mode="close")              # buy() = 종가 확인 흐름. touch 는 test_touch_* 에서
         self.bot.research = None
         self.bot.toss = FakeToss()
         self.logs = []
@@ -259,6 +304,44 @@ class VolShadow(unittest.TestCase):
     def test_day_end_no_signal_no_message(self):
         self.bot.vol_review(W)
         self.assertEqual(self.lines(BL.QUEUE), [])
+
+    def touch_buy(self):
+        self.bot.c = dict(CFG)                                         # 실전 설정 (touch)
+        self.bot.toss.prices["KYNB"] = 2.005
+        self.bot.hot(at("10:00:12"), W)
+
+    def test_touch_breakout_bar_is_signal_minute(self):
+        """touch: 돌파봉 = 매수한 그 분의 봉 (백테스트 '돌파 순간' 과 같은 봉). 그 봉이 끝난 뒤에 잼"""
+        self.touch_buy()
+        q = self.lines(BL.QUEUE)
+        self.assertEqual((len(q), q[0]["px"], q[0]["entry_mode"]), (1, 2.005, "touch"))
+        self.assertEqual([(p["t_brk"], p["t"]) for p in self.bot.vol_pend], [(FC.iso(at("10:00:00")), FC.iso(at("10:00:00")))])
+        self.bot.vol_check({"KYNB": bars_1m(brk_vol=200.0, end="10:00")}, at("10:00:30"), W)   # 봉이 아직 진행 중
+        self.assertEqual((len(self.bot.vol_pend), self.lines(BL.VOL_FILE)), (1, []))
+        self.bot.vol_check({"KYNB": bars_1m(brk_vol=200.0, end="10:01")}, at("10:01:05"), W)
+        rec = self.lines(BL.VOL_FILE)
+        self.assertEqual((rec[0]["ratio"], rec[0]["block"], rec[0]["t_brk"]), (0.2, True, FC.iso(at("10:00:00"))))
+
+    def test_touch_day_end_review(self):
+        self.touch_buy()
+        self.bot.vol_check({"KYNB": bars_1m(brk_vol=1500.0, end="10:01")}, at("10:01:05"), W)
+        full = bars_1m(brk_vol=1500.0, up_after="10:30")
+
+        class PB:
+            @staticmethod
+            def download(tks, **kw):
+                return {"KYNB": full}
+        orig = BL._pb
+        BL._pb = lambda: PB
+        try:
+            self.bot.vol_review(W)
+        finally:
+            BL._pb = orig
+        fin = [x for x in self.lines(BL.VOL_FILE) if x["kind"] == "final"]
+        self.assertEqual((fin[0]["t_brk"], fin[0]["ratio_final"], fin[0]["block"], fin[0]["why"]),
+                         (FC.iso(at("10:00:00")), 1.5, False, "익절"))
+        msg = [x for x in self.lines(BL.QUEUE) if x["strategy"] == "BF_PAPER_RESULT"]
+        self.assertIn("✅ 통과", msg[0]["text"])
 
 
 if __name__ == "__main__":
