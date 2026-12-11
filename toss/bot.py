@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-bot.py - 토스 자동매수 봇 (FL 신호 → 자동 승인 → 다음 강의 monitor.py 가 주문)
+bot.py - 토스 자동매수 봇 (실전 신호 → 자동 승인 → monitor.py 가 주문)
 
 [흐름]
-  1. 서버의 FL 모의투자 봇(fl.py)이 매수 신호를 낼 때마다 state/fl_signal_queue.jsonl 에 한 줄 기록
+  1. 신호 프로그램이 매수 신호를 낼 때마다 state/fl_signal_queue.jsonl 에 한 줄 기록
+     2026-12-11~ 실전 = 📉 A 바닥 반등 (vw_live.py, strategy=VW, bot.env ACCEPT_STRATEGY=VW). Bull Flag 는 모의로 감 (이 파일에 안 씀)
+     알림 (12/11 가독성): 신호 두 줄 (전략 · 종목 가격 · 시각 / 이유) + 자동 매수 한 줄 (금액 · 비중 · 주수 · 자리)
   2. bot.py 가 새 줄을 읽음 (2분 넘게 지난 신호는 무시)
   3. 토스 API: 토큰 → 계좌 → 달러 예수금 (+ 현재가) 조회 (toss_api_docs.md 규격)
   4. 자동 승인 규칙: 동시에 최대 3종목, 종목당 계좌의 30%, 현금 10% 는 항상 남김
@@ -49,7 +51,7 @@ HERE           = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE     = os.path.join(HERE, "bot_state.json")
 SIGNAL_QUEUE   = os.environ.get("FL_SIGNAL_QUEUE", "/home/ubuntu/scanner/state/fl_signal_queue.jsonl")
 ACCEPT         = {x.strip() for x in os.environ.get("ACCEPT_STRATEGY", "BF").split(",") if x.strip()}   # 실전으로 받을 전략
-STRATEGY_NAME  = {"BF": "Bull Flag", "FL": "FL"}
+STRATEGY_NAME  = {"BF": "🚩 Bull Flag", "FL": "FL", "VW": "📉 A 바닥 반등"}    # VW = vw_live.py A (12/11~ 실전)
 MONITOR_LOG    = os.environ.get("MONITOR_LOG", "/home/ubuntu/monitor.log")
 
 MAX_POSITIONS      = int(os.environ.get("MAX_POSITIONS", "3"))
@@ -222,18 +224,23 @@ def account_plan(buying_power, positions):
                 amount=round(max(0.0, min(per_stock, spendable)), 2))
 
 
+def strategy_line():
+    """실전 전략 · 익절·손절·최대 보유 (서버 bot.env - monitor.py 가 쓰는 값 그대로)"""
+    names = " + ".join(STRATEGY_NAME.get(a, a) for a in sorted(ACCEPT))
+    tp, sl = os.environ.get("TP_PCT"), os.environ.get("SL_PCT")
+    hold = float(os.environ.get("MAX_HOLD_MIN") or 0)
+    ex = f" · 익절 +{tp}% / 손절 -{sl}%" if os.environ.get("EXIT_MODE", "fl").lower() == "pct" and tp and sl else ""
+    return f"실전 {names}{ex}" + (f" · 최대 {hold:g}분" if hold else "")
+
+
 def signal_text(s):
-    name = f" ({html.escape(s['name'][:30])})" if s.get("name") else ""
+    """신호 두 줄 (12/11 가독성): 전략 · 종목 가격 · 한국 시각 / 왜 샀는지. 익절·손절가는 체결 알림(monitor.py)에"""
     strat = STRATEGY_NAME.get(s.get("strategy", "FL"), s.get("strategy", "FL"))
-    lines = [f"📈 <b>{strat} 매수 신호</b>", f"종목: <b>{html.escape(s['tk'])}</b>{name}",
-             f"신호: {clock(s['t_detect'])} · 신호가 {money(s['px'])}"]
-    if s.get("trigger"):
-        lines.append(f"매수 기준가 {money(s['trigger'])} 돌파 · 깃대 +{s.get('pole_pct', 0):.1f}% · 되돌림 {s.get('retr', 0):.0f}% · "
-                     f"눌림 {s.get('pb_bars', 0)}봉")
-    if s.get("SL") and s.get("TP"):
-        lines.append(f"손절 {money(s['SL'])} (-{s['sl_pct']:.2f}%) · 익절 {money(s['TP'])} (+{s['tp_pct']:.2f}%) · "
-                     f"눌림 저점 {money(s['L'])}")
-    lines.append(f"당일 {s.get('chg', 0):+.0f}% · RVOL {s.get('rvol') or 0:.1f}" + (f" · 점수 {s['score']:.0f}" if s.get("score") else ""))
+    lines = [f"{strat} · <b>{html.escape(s['tk'])}</b> {money(s['px'])} · {ts(s['t_detect']).astimezone(KST):%H:%M}"]
+    if s.get("dist_sigma") is not None:                      # 📉 A 바닥 반등 (vw_live.py)
+        lines.append(f"VWAP 아래 {s['dist_sigma']:.1f}σ 반등 · 갭 +{s.get('gap') or 0:.0f}%")
+    elif s.get("trigger"):                                   # 🚩 Bull Flag (bf_live.py)
+        lines.append(f"기준가 {money(s['trigger'])} 돌파 · 깃대 +{s.get('pole_pct', 0):.1f}% · 눌림 {s.get('pb_bars', 0)}봉")
     return "\n".join(lines)
 
 
@@ -267,25 +274,24 @@ def auto_approve(state, sid, message_id):
     head = signal_text(s)
     lk = day_lock()
     if lk:
-        return edit_message(TG_CHAT, message_id, f"{head}\n\n⏭ {html.escape(lk['why'])} ({lk['ret']:+.2f}%) - 오늘은 신규 매수 안 해요.")
+        return edit_message(TG_CHAT, message_id, f"{head}\n⏭ 안 삼 - {html.escape(lk['why'])} ({lk['ret']:+.2f}%), 오늘 매수 끝")
     today = f"{datetime.now(ET):%Y-%m-%d}"
     entered = state.setdefault("entered", {})
     for d in [d for d in entered if d != today]:
         entered.pop(d)
     prior = entered.get(today, []).count(tk)
     if prior and not ALLOW_REENTRY:
-        return edit_message(TG_CHAT, message_id, f"{head}\n\n⏭ 오늘 이미 매매한 종목이라 다시 사지 않아요 (당일 재진입 금지).")
+        return edit_message(TG_CHAT, message_id, f"{head}\n⏭ 안 삼 - 오늘 이미 매매한 종목 (재진입 금지)")
     try:
         positions = load_positions()
     except Exception as e:
         log(f"{tk} 포지션 저장소 읽기 실패: {type(e).__name__}: {e}")
-        return edit_message(TG_CHAT, message_id, f"{head}\n\n⚠️ 포지션 저장소({store.STORE}) 조회 실패, 잠시 후 다시 시도해주세요.",
+        return edit_message(TG_CHAT, message_id, f"{head}\n⚠️ 포지션 저장소({store.STORE}) 조회 실패 - 다시 시도해주세요",
                             retry_buttons(sid))
     if tk in positions:
-        return edit_message(TG_CHAT, message_id, f"{head}\n\n⏭ 이미 승인·주문·보유 중인 종목이에요 ({positions[tk].get('status')}).")
+        return edit_message(TG_CHAT, message_id, f"{head}\n⏭ 안 삼 - 이미 주문·보유 중 ({positions[tk].get('status')})")
     if len(positions) >= MAX_POSITIONS:
-        return edit_message(TG_CHAT, message_id,
-                            f"{head}\n\n⏭ 자동 매수 안 함 - 동시 보유 한도 {MAX_POSITIONS}종목이 찼어요 ({', '.join(positions)}).",
+        return edit_message(TG_CHAT, message_id, f"{head}\n⏭ 안 삼 - {MAX_POSITIONS}종목 보유 중 ({', '.join(positions)})",
                             retry_buttons(sid))
     try:
         token = toss_get_token()
@@ -293,7 +299,7 @@ def auto_approve(state, sid, message_id):
         buying_power = get_buying_power(token, account_seq)
     except Exception as e:
         log(f"{tk} 예수금 조회 실패: {type(e).__name__}: {e}")
-        return edit_message(TG_CHAT, message_id, f"{head}\n\n⚠️ 예수금 조회 실패, 잠시 후 다시 시도해주세요.", retry_buttons(sid))
+        return edit_message(TG_CHAT, message_id, f"{head}\n⚠️ 예수금 조회 실패 - 다시 시도해주세요", retry_buttons(sid))
     try:
         price = get_price(token, tk)
     except Exception:
@@ -301,16 +307,15 @@ def auto_approve(state, sid, message_id):
     with positions_lock():
         positions = load_positions()                          # 조회하는 사이 바뀌었을 수 있어 다시 확인
         if tk in positions or len(positions) >= MAX_POSITIONS:
-            return edit_message(TG_CHAT, message_id, f"{head}\n\n⏭ 방금 다른 신호로 자리가 찼어요.", retry_buttons(sid))
+            return edit_message(TG_CHAT, message_id, f"{head}\n⏭ 안 삼 - 방금 다른 신호로 자리가 참", retry_buttons(sid))
         plan = account_plan(buying_power, positions)
         amount = plan["amount"]
         if amount < MIN_BUY_USD or (price and amount < price):
-            why = (f"토스 현재가 {money(price)} 라 ${amount:.2f} 로는 1주도 살 수 없어요 (소수점 주식 불가)."
+            why = (f"${amount:.2f} 로는 1주({money(price)})도 못 삼"
                    if price and amount >= MIN_BUY_USD else
-                   f"현금 {CASH_RESERVE_PCT:g}% 를 남기면 쓸 수 있는 돈이 없어요.")
-            return edit_message(TG_CHAT, message_id,
-                                f"{head}\n\n⏭ 자동 매수 안 함\n달러 예수금: <b>${buying_power:.2f}</b> · 계좌 추정 "
-                                f"${plan['total']:.2f}\n{why}", retry_buttons(sid))
+                   f"현금 {CASH_RESERVE_PCT:g}% 를 남기면 쓸 돈이 없음")
+            return edit_message(TG_CHAT, message_id, f"{head}\n⏭ 안 삼 - {why} (달러 예수금 ${buying_power:,.2f})",
+                                retry_buttons(sid))
         positions[tk] = dict(symbol=tk, status="APPROVED", chat_id=TG_CHAT, message_id=message_id, budget=amount,
                              signal_low=s.get("L"), stop=s.get("SL"), target=s.get("TP"), signal_price=s.get("px"),
                              signal_id=sid, approved_at=now_utc().isoformat(), source=s.get("strategy", "FL"))
@@ -319,12 +324,10 @@ def auto_approve(state, sid, message_id):
     entered.setdefault(today, []).append(tk)                      # 당일 매매 기록 (ALLOW_REENTRY=false 면 재진입 금지에 씀)
     log(f"{tk} 자동 승인 ${amount:.2f} (예수금 ${buying_power:.2f}, {n}/{MAX_POSITIONS})" + (f" - 오늘 {prior + 1}번째 진입" if prior else ""))
     run_monitor_now()
-    shares = f" → 약 {int(amount // price)}주 (토스 현재가 {money(price)})" if price else ""
+    shares = f" · 약 {int(amount // price)}주" if price else ""
     return edit_message(TG_CHAT, message_id,
-                        f"{head}\n\n🤖 <b>자동 승인</b> ({n}/{MAX_POSITIONS}종목){f' · 오늘 {prior + 1}번째 진입' if prior else ''}\n"
-                        f"달러 예수금: <b>${buying_power:.2f}</b> · 계좌 추정 ${plan['total']:.2f}\n"
-                        f"매수 금액: <b>${amount:.2f}</b> (계좌의 {amount / plan['total'] * 100:.0f}%){shares}\n"
-                        f"주문은 monitor.py 가 시장가로 넣어요 ({APPROVAL_TTL_MIN:g}분 안에 안 들어가면 승인 만료)",
+                        f"{head}\n🤖 자동 매수 <b>${amount:,.2f}</b> (계좌 {amount / plan['total'] * 100:.0f}%){shares} · "
+                        f"{n}/{MAX_POSITIONS}종목" + (f" · 오늘 {prior + 1}번째" if prior else ""),
                         [[{"text": "❌ 승인 취소", "callback_data": f"cancel:{tk}"}]])
 
 
@@ -346,9 +349,9 @@ def on_signal(state, s):
     for k in sorted(state["signals"], key=int)[:-50]:          # 최근 50개만 기억
         state["signals"].pop(k)
     if s.get("block"):
-        send_message(TG_CHAT, f"{signal_text(s)}\n\n⏭ 건너뜀: {html.escape(str(s['block']))}")
+        send_message(TG_CHAT, f"{signal_text(s)}\n⏭ 건너뜀 - {html.escape(str(s['block']))}")
         return
-    mid = send_message(TG_CHAT, f"{signal_text(s)}\n\n⏳ 토스 예수금 확인 중…")
+    mid = send_message(TG_CHAT, f"{signal_text(s)}\n⏳ 예수금 확인 중…")
     auto_approve(state, sid, mid)
 
 
@@ -391,19 +394,19 @@ def handle_cancel(cq, symbol):
 
 
 def status_text():
-    lines = ["📋 <b>상태</b>"]
+    lines = ["📋 <b>상태</b>", strategy_line()]
     try:
         token = toss_get_token()
-        lines.append(f"달러 예수금: <b>${get_buying_power(token, get_account_seq(token)):.2f}</b>")
+        bp = f"${get_buying_power(token, get_account_seq(token)):,.2f}"
     except Exception:
-        lines.append("달러 예수금: 조회 실패, 잠시 후 다시 시도해주세요")
+        bp = "조회 실패"
     try:
         positions = load_positions()
     except Exception:
-        return "\n".join(lines + [f"포지션 저장소({store.STORE}) 조회 실패"])
-    lines.append(f"종목 {len(positions)}/{MAX_POSITIONS} (종목당 {POSITION_PCT:g}% · 현금 {CASH_RESERVE_PCT:g}% 유지)")
+        return "\n".join(lines + [f"달러 예수금 {bp} · 포지션 저장소({store.STORE}) 조회 실패"])
+    lines.append(f"달러 예수금 {bp} · 보유 {len(positions)}/{MAX_POSITIONS} (종목당 {POSITION_PCT:g}% · 현금 {CASH_RESERVE_PCT:g}%)")
     for tk, p in positions.items():
-        lines.append(f"• {html.escape(tk)} {p.get('status')} ${float(p.get('budget') or 0):.2f}")
+        lines.append(f"• {html.escape(tk)} {p.get('status')} ${float(p.get('budget') or 0):,.2f}")
     return "\n".join(lines)
 
 
@@ -416,8 +419,8 @@ def handle_update(state, u):
         if text in ("상태", "/상태", "/status"):
             send_message(TG_CHAT, status_text())
         elif text == "/start":
-            send_message(TG_CHAT, f"🤖 토스 자동매수 봇입니다. FL 신호가 오면 자동 승인해요 "
-                                  f"({MAX_POSITIONS}종목 · 종목당 {POSITION_PCT:g}% · 현금 {CASH_RESERVE_PCT:g}%).\n'상태' 라고 보내면 현황을 알려드려요.")
+            send_message(TG_CHAT, f"🤖 토스 자동매수 봇 - 신호가 오면 자동 매수해요\n{strategy_line()}\n"
+                                  f"{MAX_POSITIONS}종목 · 종목당 {POSITION_PCT:g}% · 현금 {CASH_RESERVE_PCT:g}%\n'상태' 라고 보내면 현황을 알려드려요")
         return
     if not cq or str(cq.get("message", {}).get("chat", {}).get("id")) != TG_CHAT:
         return
@@ -431,11 +434,11 @@ def handle_update(state, u):
         return edit_message(TG_CHAT, mid, "⏭ 오래된 신호라 처리하지 않아요.")
     if act == "pass":
         answer(cq["id"], "패스")
-        return edit_message(TG_CHAT, mid, f"{signal_text(s)}\n\n⏭ 패스했어요.")
+        return edit_message(TG_CHAT, mid, f"{signal_text(s)}\n⏭ 패스")
     if act == "retry":
         if (now_utc() - ts(s["t_detect"])).total_seconds() > RETRY_MAX_AGE_SEC:
             answer(cq["id"], "신호가 오래돼서 다시 시도하지 않아요")
-            return edit_message(TG_CHAT, mid, f"{signal_text(s)}\n\n⏭ 신호가 {RETRY_MAX_AGE_SEC // 60}분 넘게 지나서 다시 시도하지 않아요.")
+            return edit_message(TG_CHAT, mid, f"{signal_text(s)}\n⏭ 신호 {RETRY_MAX_AGE_SEC // 60}분 넘게 지나서 다시 시도 안 함")
         answer(cq["id"], "다시 시도")
         auto_approve(state, arg, mid)
 

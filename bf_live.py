@@ -11,8 +11,9 @@ bf_live.py - Bull Flag V2 실시간 신호 (서버 bf-live.service, 평일 뉴�
                 현재가 > 9EMA > VWAP, 진입가 entry_price_ranges (예 $1~3, $10~20), 신규 매수 시간 안, 깃대마다 1번
   -> state/fl_signal_queue.jsonl 에 strategy=BF 로 기록 -> 토스 자동매수 봇(bot.py)이 자동 승인
   -> monitor.py 가 즉시 시장가 매수, 손절·익절 조건주문, 60분 지나면·전량 청산 시각에 청산
-  ※ 2026-12-11~ 사용자: 실전은 📉 A 바닥 반등 (vw_live.py, strategy=VW). 서버 bot.env ACCEPT_STRATEGY=VW 라 BF 신호는
-    주문 안 됨 (bf_config live_orders false) - 이 프로그램은 거래량 기록·🔥 공격형 모의용으로 계속 돎
+  ※ 2026-12-11~ 사용자: '실전은 A형으로만, Bull Flag 는 모의로'. bf_config live_orders false 면 BF 신호를 실전 신호 파일에
+    안 쓰고 state/bf_signals.jsonl 에만 (주문 없음) -> 🧪 🚩 Bull Flag 모의 (research: 기본 +5/-5 · 공격형 +15/-4) 와
+    거래량 기록만. 장 마감 요약도 🧪 모의 텔레그램으로. 실전은 📉 A 바닥 반등 (vw_live.py, strategy=VW)
 [모의] paper_price_ranges (예 $10~20) 돌파는 strategy=BF_PAPER 로만 기록 (bot.py 가 받지 않음 = 주문 없음).
        장 끝나면 그날 모의 신호를 백테스트와 같은 방식(bf_core.sim_signal)으로 채점 -> state/bf_paper_results.jsonl,
        요약은 strategy=BF_PAPER_RESULT 로 신호 파일에 남겨 bot.py 가 텔레그램으로 보냄
@@ -22,6 +23,7 @@ bf_live.py - Bull Flag V2 실시간 신호 (서버 bf-live.service, 평일 뉴�
        research.price_ranges 안의 돌파(strategy=BF_RESEARCH, bot.py 가 받지 않음)
        -> 🧪 모의매매 텔레그램(알림설정.json)으로 가상 매수·청산·장 마감 요약
        2026-12-10~: 🔥 실전매매 공격형 = 실전 신호만 (price_ranges []) 익절 +15 / 손절 -4, 알림은 익절·손절·승률만
+       2026-12-11~: 🚩 Bull Flag (모의) = 기본 +5/-5 (12/10 까지 실전 설정) + 공격형 +15/-4, 짧은 알림
 [실행] python bf_live.py          실시간 (서비스)
        python bf_live.py --check  최근 장으로 한 번 검색만 (신호 안 씀)
 """
@@ -37,11 +39,12 @@ import pandas as pd
 
 import bf_core as BC
 import fl_core as FC
-from bf_research import Research
+from bf_research import Research, send_paper
 from fl_core import KST_S, MIN, clk, day_windows, iso, now_et, regular_1m, round_near
 from toss_quote import TossQuote
 
 QUEUE = os.path.join(FC.STATE_DIR, "fl_signal_queue.jsonl")
+BF_SIGNALS = os.path.join(FC.STATE_DIR, "bf_signals.jsonl")      # 12/11~ live_orders false: Bull Flag 신호는 여기만 (실전 신호 파일엔 안 씀)
 PAPER_FILE = os.path.join(FC.STATE_DIR, "bf_paper_results.jsonl")
 VOL_FILE = os.path.join(FC.STATE_DIR, "bf_vol_shadow.jsonl")
 FLOAT_FILE = os.path.join(FC.HERE, "cache", "bf_float.json")
@@ -86,6 +89,7 @@ class BFLive:
         self.loop_n = 0
         self._qqq = None                                               # (받은 시각, QQQ 정규장 1분봉) - 연구판 시장 필터
         self.vol_pend = []                                             # 거래량 기록: 돌파봉 거래량을 아직 안 잰 실전 신호
+        self.paper_send = send_paper                                   # 🧪 모의 텔레그램 (실전 아닐 때 장 마감 요약)
 
     @staticmethod
     def rng_text(rs):
@@ -382,8 +386,9 @@ class BFLive:
                  f"깃대 +{rec['pole_pct']:.1f}%, 되돌림 {rec['retr']:.0f}%, 눌림 {rec['pb_bars']}봉)")
         if self.check:
             return
-        os.makedirs(os.path.dirname(QUEUE), exist_ok=True)
-        with open(QUEUE, "a", encoding="utf-8") as f:
+        path = self.sig_file()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         if strat == "BF" and self.vol_cfg()["enabled"]:               # 거래량 기록 (실전 신호만, 기록만)
             self.vol_pend.append(dict(day=rec["t"][:10], tk=tk, t=rec["t"], t_brk=rec.get("t_brk") or rec["t"], px=rec["px"]))
@@ -482,12 +487,33 @@ class BFLive:
             gap = TOSS_HOT_SEC if (busy and self.toss.available()) else HOT_SEC
             time.sleep(max(1.0, gap - (now_et() - now).total_seconds()))
 
+    # ───────── 실전 / 모의 구분 (12/11~ Bull Flag 는 모의) ─────────
+    def is_live(self):
+        return bool(self.c.get("live_orders", True))
+
+    def sig_file(self):
+        """Bull Flag 신호 기록: 실전이면 실전 신호 파일 (bot.py 가 주문), 아니면 state/bf_signals.jsonl (주문 없음)"""
+        return QUEUE if self.is_live() else BF_SIGNALS
+
+    def report(self, d, text):
+        """장 마감 요약: 실전이면 신호 파일 BF_PAPER_RESULT (bot.py 가 🔴 실전 텔레그램), 아니면 🧪 모의 텔레그램"""
+        self.log(text)
+        if self.check:
+            return
+        if not self.is_live():
+            return self.paper_send(text, self.log)
+        now = now_et()
+        with open(QUEUE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(dict(strategy="BF_PAPER_RESULT", tk="-", day=d, t=iso(now), t_detect=iso(now), text=text),
+                               ensure_ascii=False) + "\n")
+
     def paper_review(self, W):
-        """오늘 모의(BF_PAPER) 신호 채점 -> state/bf_paper_results.jsonl + 텔레그램 요약(BF_PAPER_RESULT, bot.py 가 보냄)"""
+        """오늘 모의(BF_PAPER) 신호 채점 -> state/bf_paper_results.jsonl + 텔레그램 요약 (report)"""
         d = str(W["open"].date())
         sigs = []
-        if os.path.exists(QUEUE):
-            for line in open(QUEUE, encoding="utf-8"):
+        path = self.sig_file()
+        if os.path.exists(path):
+            for line in open(path, encoding="utf-8"):
                 try:
                     s = json.loads(line)
                 except Exception:
@@ -522,19 +548,14 @@ class BFLive:
         rng = ", ".join(f"${a:g}~{b:g}" for a, b in self.paper)
         k = lambda xs: (f"승률 {sum(x['net_pct'] > 0 for x in xs) / len(xs) * 100:.0f}% · "
                         f"평균 {sum(x['net_pct'] for x in xs) / len(xs):+.2f}%") if xs else "-"
-        lines = [f"📝 <b>{rng} 모의 결과</b> (실제 주문 없음) · {d}",
+        lines = [f"📝 {rng} 모의 결과 · {d[5:].replace('-', '/')}",
                  f"오늘 {len(rows)}건" + (f": {k(rows)}" if rows else " - 신호 없음")]
         for r in rows:
             lines.append(f"· {pd.Timestamp(r['t']).tz_convert(FC.ET_S):%H:%M} {r['tk']} ${r['px']:.2f} → {r['why']} "
-                         f"{r['net_pct']:+.1f}% ({r['hold_min']}분, 최대 +{r['mfe_pct']:.1f}%)")
+                         f"{r['net_pct']:+.1f}% ({r['hold_min']}분)")
         allr = list(hist.values())
-        lines.append(f"누적 {len(allr)}건 ({len({x['day'] for x in allr})}일): {k(allr)} (비용 반영, 백테스트와 같은 채점)")
-        text = "\n".join(lines)
-        self.log(text.replace("<b>", "").replace("</b>", ""))
-        now = now_et()
-        with open(QUEUE, "a", encoding="utf-8") as f:
-            f.write(json.dumps(dict(strategy="BF_PAPER_RESULT", tk="-", day=d, t=iso(now), t_detect=iso(now), text=text),
-                               ensure_ascii=False) + "\n")
+        lines.append(f"누적 {len(allr)}건 ({len({x['day'] for x in allr})}일): {k(allr)}")
+        self.report(d, "\n".join(lines))
 
     def vol_review(self, W):
         """장 마감 뒤: 오늘 실전 신호(BF)마다 다 받은 1분봉으로 돌파봉 거래량을 다시 재고 백테스트 방식(토스 수수료 0.1%,
@@ -553,11 +574,11 @@ class BFLive:
                         except Exception:
                             continue
             return out
-        sigs = [s for s in read(QUEUE) if s.get("strategy") == "BF" and str(s.get("t", ""))[:10] == d]
+        sigs = [s for s in read(self.sig_file()) if s.get("strategy") == "BF" and str(s.get("t", ""))[:10] == d]
         hist = read(VOL_FILE)
         live = {(x["tk"], x["t"]): x for x in hist if x.get("kind") == "live"}
         if not sigs:
-            self.log("[거래량 기록] 오늘 실전 신호 없음 - 요약 안 보냄")
+            self.log("[거래량 기록] 오늘 Bull Flag 신호 없음 - 요약 안 보냄")
             return
         data = _pb().download(sorted({s["tk"] for s in sigs}), period="1d", interval="1m", prepost=False)
         cfgx = dict(self.c, fee_pct=0.1)
@@ -589,28 +610,16 @@ class BFLive:
         fin_all = {(x["tk"], x["t"]): x for x in hist if x.get("kind") == "final"}
         fin_all.update({(x["tk"], x["t"]): x for x in rows})
         allr = [x for x in fin_all.values() if x.get("net_pct") is not None]
-        avg = lambda xs: (f"{len(xs)}건 승률 {sum(x['net_pct'] > 0 for x in xs) / len(xs) * 100:.0f}% · "
-                          f"평균 {sum(x['net_pct'] for x in xs) / len(xs):+.2f}%") if xs else "0건"
-        nb = sum(x["block"] for x in rows)
-        live = self.c.get("live_orders", True)                      # 12/11~ false: 실전은 A (vw_live), BF 는 주문 없이 기록만
-        lines = [f"📊 <b>{'' if live else 'Bull Flag '}돌파 거래량 기록</b> ({'기록만 · 매매는 그대로' if live else '실전 주문 안 함 · 기록만'}) · {d}",
-                 f"오늘 {'실전' if live else 'Bull Flag'} 신호 {len(rows)}건 중 돌파봉 거래량 {mr:g}배 미만 {nb}건 "
-                 f"(= 거래량 필터였다면 안 샀을 신호)"]
-        for x in rows:
-            rr = "계산 불가(장 초반)" if x["ratio"] is None else f"{x['ratio']:.2f}배"
-            if x["ratio_live"] is not None and x["ratio_final"] is not None and abs(x["ratio_final"] - x["ratio_live"]) > 0.2 * max(x["ratio_live"], 0.05):
-                rr += f"(장 끝 {x['ratio_final']:.2f})"
+        avg = lambda xs: (f"{len(xs)}건 승률 {sum(x['net_pct'] > 0 for x in xs) / len(xs) * 100:.0f}% "
+                          f"평균 {sum(x['net_pct'] for x in xs) / len(xs):+.1f}%") if xs else "0건"
+        lines = [f"{'' if self.is_live() else '🧪 '}📊 Bull Flag 돌파 거래량 · {d[5:].replace('-', '/')} (기록만, 기준 {mr:g}배)"]
+        for x in rows:                                              # 12/11 가독성: 신호마다 한 줄
+            rr = "계산 불가" if x["ratio"] is None else f"{x['ratio']:.2f}배"
             out = f"{x['why']} {x['net_pct']:+.1f}%" if x["net_pct"] is not None else "채점 불가"
-            lines.append(f"· {pd.Timestamp(x['t']).tz_convert(FC.ET_S):%H:%M} {x['tk']} ${x['px']:.2f} 거래량 {rr} "
-                         f"{'❌ 안 샀을 것' if x['block'] else '✅ 통과'} → {out}")
-        lines.append(f"누적 ({len({x['day'] for x in allr})}일, 백테스트 방식 채점): 통과 {avg([x for x in allr if not x['block']])} / "
-                     f"걸렀을 것 {avg([x for x in allr if x['block']])}")
-        text = "\n".join(lines)
-        self.log(text.replace("<b>", "").replace("</b>", ""))
-        now = now_et()
-        with open(QUEUE, "a", encoding="utf-8") as f:
-            f.write(json.dumps(dict(strategy="BF_PAPER_RESULT", tk="-", day=d, t=iso(now), t_detect=iso(now), text=text),
-                               ensure_ascii=False) + "\n")
+            lines.append(f"{pd.Timestamp(x['t']).tz_convert(FC.ET_S):%H:%M} {x['tk']} {rr} {'❌' if x['block'] else '✅'} → {out}")
+        lines.append(f"누적 {len({x['day'] for x in allr})}일: ✅ {avg([x for x in allr if not x['block']])} / "
+                     f"❌ {avg([x for x in allr if x['block']])}")
+        self.report(d, "\n".join(lines))
 
     def check_once(self):
         """최근 장(장 전이면 어제 장)으로 검색·상태 기계 한 번 - 신호 파일에는 안 씀"""

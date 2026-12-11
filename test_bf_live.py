@@ -44,7 +44,8 @@ class Harness:
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
-        BL.QUEUE = os.path.join(self.tmp, "q.jsonl")
+        BL.QUEUE = os.path.join(self.tmp, "q.jsonl")                   # 실전 신호 파일 대신
+        BL.BF_SIGNALS = os.path.join(self.tmp, "bf.jsonl")             # Bull Flag 신호 파일 대신 (12/11~ 모의)
         self.bot = BL.BFLive(CFG)
         if self.MODE:
             self.bot.c = dict(self.bot.c, entry_mode=self.MODE)
@@ -62,9 +63,11 @@ class Harness:
         self.bot.hot(at(t), W)
 
     def queue(self):
-        if not os.path.exists(BL.QUEUE):
+        """Bull Flag 신호 기록 (12/11~ 실전 아님 -> bf_signals.jsonl)"""
+        path = self.bot.sig_file()
+        if not os.path.exists(path):
             return []
-        with open(BL.QUEUE, encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             return [json.loads(x) for x in f]
 
 
@@ -192,14 +195,33 @@ def bars_1m(brk_vol=200.0, base_vol=1000.0, brk="10:00", start="09:30", end="15:
     return df
 
 
+class Routing(Harness, unittest.TestCase):
+    """12/11 사용자 '실전은 A형으로만, Bull Flag 는 모의로': live_orders false 면 Bull Flag 신호는 실전 신호 파일에 아예 안 씀"""
+
+    def lines(self, path):
+        return [json.loads(x) for x in open(path, encoding="utf-8")] if os.path.exists(path) else []
+
+    def test_bf_goes_to_paper_file_only(self):
+        self.assertIs(self.bot.is_live(), False)
+        self.bot.emit("KYNB", R(), 2.005, at("10:00:12"), src="토스", W=W)
+        self.assertEqual(self.lines(BL.QUEUE), [])
+        self.assertEqual([(x["strategy"], x["tk"]) for x in self.lines(BL.BF_SIGNALS)], [("BF", "KYNB")])
+        self.bot.c = dict(self.bot.c, live_orders=True)                # 다시 실전으로 돌리면 실전 신호 파일
+        self.bot.emit("ABCD", R(), 2.005, at("10:05:12"), src="토스", W=W)
+        self.assertEqual([x["tk"] for x in self.lines(BL.QUEUE)], ["ABCD"])
+
+
 class VolShadow(unittest.TestCase):
     """2026-12-10 사용자 '2번 = 기록만': 실전 신호의 돌파봉 거래량 배수 기록 (매매 판단은 안 바뀜)"""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         BL.QUEUE = os.path.join(self.tmp, "q.jsonl")
+        BL.BF_SIGNALS = os.path.join(self.tmp, "bf.jsonl")
         BL.VOL_FILE = os.path.join(self.tmp, "vol.jsonl")
         self.bot = BL.BFLive(CFG)
+        self.sent = []
+        self.bot.paper_send = lambda text, log=None: self.sent.append(text)   # 🧪 모의 텔레그램 대신
         self.bot.c = dict(self.bot.c, entry_mode="close")              # buy() = 종가 확인 흐름. touch 는 test_touch_* 에서
         self.bot.research = None
         self.bot.toss = FakeToss()
@@ -233,9 +255,10 @@ class VolShadow(unittest.TestCase):
         self.assertAlmostEqual(BC.vol_ratio(v, 5), 1.0)
 
     def test_live_signal_unchanged_and_tracked(self):
-        """매수 신호는 그대로 나가고, 돌파봉(10:00) 거래량을 잴 목록에 들어감"""
+        """매수 신호는 그대로 기록되고, 돌파봉(10:00) 거래량을 잴 목록에 들어감. 12/11~ 실전 신호 파일에는 안 씀 (모의)"""
         self.buy()
-        q = self.lines(BL.QUEUE)
+        self.assertEqual(self.lines(BL.QUEUE), [])
+        q = self.lines(BL.BF_SIGNALS)
         self.assertEqual((len(q), q[0]["strategy"], q[0]["px"]), (1, "BF", 2.02))
         self.assertEqual(q[0]["t_brk"], FC.iso(at("10:00:00")))
         self.assertEqual([(p["tk"], p["t_brk"], p["t"]) for p in self.bot.vol_pend],
@@ -252,7 +275,7 @@ class VolShadow(unittest.TestCase):
         self.assertEqual((len(rec), rec[0]["kind"], rec[0]["ratio"], rec[0]["block"]), (1, "live", 0.2, True))
         self.assertTrue(any("0.20배" in m and "안 샀을 신호" in m for m in self.logs))
         self.assertEqual(self.bot.vol_pend, [])
-        self.assertEqual(len(self.lines(BL.QUEUE)), 1)                 # 기록만: 신호 파일엔 매수 신호 하나 그대로
+        self.assertEqual(len(self.lines(BL.BF_SIGNALS)), 1)            # 기록만: 신호 파일엔 매수 신호 하나 그대로
 
     def test_enough_volume_passes(self):
         self.buy()
@@ -296,26 +319,26 @@ class VolShadow(unittest.TestCase):
         fin = [x for x in self.lines(BL.VOL_FILE) if x["kind"] == "final"]
         self.assertEqual((len(fin), fin[0]["ratio_live"], fin[0]["ratio_final"], fin[0]["block"], fin[0]["why"]),
                          (1, 0.2, 0.2, True, "익절"))
-        msg = [x for x in self.lines(BL.QUEUE) if x["strategy"] == "BF_PAPER_RESULT"]
-        self.assertEqual(len(msg), 1)
-        self.assertIn("KYNB", msg[0]["text"])
-        self.assertIn("0.20배 ❌ 안 샀을 것", msg[0]["text"])
-        self.assertIn("걸렀을 것 1건", msg[0]["text"])
-        self.assertTrue(msg[0]["text"].startswith("📊 <b>Bull Flag 돌파 거래량 기록</b> (실전 주문 안 함 · 기록만)"))   # 12/11~ 실전은 A
-        self.assertIn("오늘 Bull Flag 신호 1건 중", msg[0]["text"])
-        self.bot.c = dict(self.bot.c, live_orders=True)                  # Bull Flag 실전으로 되돌리면 예전 문구
+        self.assertEqual(self.lines(BL.QUEUE), [])                     # 12/11~ 요약은 🧪 모의 텔레그램 (실전 봇 안 거침)
+        r = fin[0]["net_pct"]
+        self.assertEqual(self.sent, [f"🧪 📊 Bull Flag 돌파 거래량 · {D[5:].replace('-', '/')} (기록만, 기준 0.4배)\n"
+                                     f"10:01 KYNB 0.20배 ❌ → 익절 {r:+.1f}%\n"
+                                     f"누적 1일: ✅ 0건 / ❌ 1건 승률 100% 평균 {r:+.1f}%"])
+        with open(BL.QUEUE, "w", encoding="utf-8") as f:                 # Bull Flag 실전으로 되돌리면: 실전 신호 파일 + 🔴 요약
+            f.write(open(BL.BF_SIGNALS, encoding="utf-8").read())
+        self.bot.c = dict(self.bot.c, live_orders=True)
         BL._pb = lambda: PB
         try:
             self.bot.vol_review(W)
         finally:
             BL._pb = orig
         msg = [x for x in self.lines(BL.QUEUE) if x["strategy"] == "BF_PAPER_RESULT"]
-        self.assertTrue(msg[-1]["text"].startswith("📊 <b>돌파 거래량 기록</b> (기록만 · 매매는 그대로)"))
-        self.assertIn("오늘 실전 신호 1건 중", msg[-1]["text"])
+        self.assertEqual(len(self.sent), 1)
+        self.assertTrue(msg[-1]["text"].startswith("📊 Bull Flag 돌파 거래량 · "))
 
     def test_day_end_no_signal_no_message(self):
         self.bot.vol_review(W)
-        self.assertEqual(self.lines(BL.QUEUE), [])
+        self.assertEqual((self.lines(BL.QUEUE), self.sent), ([], []))
 
     def touch_buy(self):
         self.bot.c = dict(CFG)                                         # 실전 설정 (touch)
@@ -325,7 +348,7 @@ class VolShadow(unittest.TestCase):
     def test_touch_breakout_bar_is_signal_minute(self):
         """touch: 돌파봉 = 매수한 그 분의 봉 (백테스트 '돌파 순간' 과 같은 봉). 그 봉이 끝난 뒤에 잼"""
         self.touch_buy()
-        q = self.lines(BL.QUEUE)
+        q = self.lines(BL.BF_SIGNALS)
         self.assertEqual((len(q), q[0]["px"], q[0]["entry_mode"]), (1, 2.005, "touch"))
         self.assertEqual([(p["t_brk"], p["t"]) for p in self.bot.vol_pend], [(FC.iso(at("10:00:00")), FC.iso(at("10:00:00")))])
         self.bot.vol_check({"KYNB": bars_1m(brk_vol=200.0, end="10:00")}, at("10:00:30"), W)   # 봉이 아직 진행 중
@@ -352,8 +375,7 @@ class VolShadow(unittest.TestCase):
         fin = [x for x in self.lines(BL.VOL_FILE) if x["kind"] == "final"]
         self.assertEqual((fin[0]["t_brk"], fin[0]["ratio_final"], fin[0]["block"], fin[0]["why"]),
                          (FC.iso(at("10:00:00")), 1.5, False, "익절"))
-        msg = [x for x in self.lines(BL.QUEUE) if x["strategy"] == "BF_PAPER_RESULT"]
-        self.assertIn("✅ 통과", msg[0]["text"])
+        self.assertIn("10:00 KYNB 1.50배 ✅ → 익절", self.sent[0])
 
 
 if __name__ == "__main__":

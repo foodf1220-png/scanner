@@ -376,10 +376,10 @@ class Live(Base):
 class LiveConfigOff(unittest.TestCase):
     def test_bull_flag_research_paper_removed_from_live(self):
         """12/04 예전 Bull Flag 연구판 4버전 (실전 범위 밖 신호까지) 은 없음.
-        12/10~ bf_live 안 모의는 🔥 실전매매 공격형 하나 (실전 신호만 +15/-4, test_research.Aggressive)"""
+        12/11~ bf_live 안 모의는 🚩 Bull Flag 기본 +5/-5 · 공격형 +15/-4 (진입가 범위 안 신호만, test_research.BullFlagPaper)"""
         cfg = BC.load_config()
         r = cfg.get("research") or {}
-        self.assertEqual([v["name"] for v in r.get("variants", [])], ["실전매매 공격형"])
+        self.assertEqual([v["name"] for v in r.get("variants", [])], ["기본", "공격형"])
         import bf_live as BL
         bot = BL.BFLive(cfg)
         self.assertEqual(bot.rsch, [])                                  # 실전 범위 밖 연구 신호 없음

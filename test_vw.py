@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """test_vw.py - VWAP 2.5σ 양봉 (vw_core · vw_backtest · vw_live) 검증. 실행: python -m unittest test_vw -v"""
+import collections
 import json
 import os
 import shutil
@@ -218,14 +219,11 @@ class Paper(Base):
         self.assertAlmostEqual(p1["E"], 2.004)
         self.assertEqual((p1["TP"], p1["SL"], p1["hold"]), (2.12, 1.88, 60))
         self.assertEqual((p2["TP"], p2["SL"]), (2.08, 1.86))
-        m = self.sent[-1]
-        self.assertTrue(m.startswith("🧪 📉 A 바닥 반등 · AAA $2.00 (토스) · 오늘 1번째"))
-        self.assertIn("VWAP 2.5σ 양봉 · 갭 +25% · VWAP $2.14 · σ 2.5% · 하단선 $2.01", m)
-        self.assertIn("신호 봉 뉴욕 10:29 $1.98 → $2.00 (VWAP -2.6σ) · 거래대금 $12.3M", m)
-        self.assertIn("① +6/-6  매수 $2.00 → 익절 $2.12 (+6%) / 손절 $1.88 (-6%) · 11:30 시간 청산", m)
-        self.assertIn("② 원안 +4/-7  매수 $2.00 → 익절 $2.08 (+4%) / 손절 $1.86 (-7%)", m)
-        self.assertIn("④ 3σ  - VWAP -2.6σ (3σ 이상만)", m)
-        self.assertTrue(m.splitlines()[-1].startswith("📊 📉 A 바닥 반등 누적: 아직 끝난 거래 없음"))
+        self.assertEqual(self.sent[-1], "🧪 📉 A 바닥 반등 · AAA 매수 $2.00\n"          # 12/11 가독성: 제목 + 버전마다 한 줄
+                                        "+6/-6: 익절 $2.12 (+6%) · 손절 $1.88 (-6%) · 최대 60분\n"
+                                        "원안 +4/-7: 익절 $2.08 (+4%) · 손절 $1.86 (-7%) · 최대 60분\n"
+                                        "σ 2% 이상만: 익절 $2.12 (+6%) · 손절 $1.88 (-6%) · 최대 60분")
+        self.assertEqual(self.lines("sg.jsonl")[-1]["decide"]["④"], "VWAP -2.6σ (3σ 이상만)")   # 안 산 이유는 기록에
         self.sig("LOW", 3.00, "10:31", dist=3.4, sigma_pct=1.2)
         self.assertEqual(self.held("LOW"), ["①", "②", "④"])
         self.assertEqual(self.lines("sg.jsonl")[-1]["decide"]["③"], "σ 1.2% (2% 이상만)")
@@ -235,11 +233,12 @@ class Paper(Base):
             self.sig(tk, 2.0, hh)
         self.sig("A4", 2.0, "10:33", dist=3.5)                                     # 3종목 꽉 참 (④ 는 3σ 라 비어 있음)
         self.assertEqual(self.held("A4"), ["④"])
-        self.assertIn("① +6/-6  - 동시 3종목 보유 중", self.sent[-1])
+        self.assertEqual(self.lines("sg.jsonl")[-1]["decide"]["①"], "동시 3종목 보유 중")
         q = lambda tks, W: {tk: (1.88, "토스") for tk in tks}                       # ①③④ 손절가 $1.88 (② 는 $1.86 이라 그대로)
         self.R.tick(t_of("10:40"), W, q, force=True)
-        self.assertIn("⏸ ① +6/-6 3연속 손실 - 뉴욕 11:10까지 쉼", self.sent[-1])     # 3 x -$66 = -$197 (아직 -2% 아님)
-        self.assertIn("🧪 🔴 📉 A 바닥 반등 · ① +6/-6 손절 · A1  -6.56% ($-66)", self.sent[-1])
+        self.assertIn("⏸ +6/-6 3연속 손실 - 뉴욕 11:10까지 쉼", self.sent[-1])        # 3 x -$66 = -$197 (아직 -2% 아님)
+        self.assertIn("🧪 📉 A 바닥 반등 · A1 손절 🔴 -6.6% (+6/-6)", self.sent[-1])
+        self.assertIn("+6/-6 누적 익절 0 · 손절 3 · 승률 0% · 합계 -19.7%", self.sent[-1])
         self.assertEqual(self.held(), ["②", "②", "②"])
         self.sig("B1", 2.0, "10:50")
         self.assertEqual(self.held("B1"), [])
@@ -277,15 +276,13 @@ class Paper(Base):
         self.sig("BBB", 3.00, "15:00", dist=3.2)
         self.R.day_end(W["flat"], W, lambda tks, W: {"BBB": (3.10, "토스")})
         s = self.sent[-1]
-        self.assertTrue(s.startswith("🧪 📉 A 바닥 반등 모의 결과 · 2026-11-30"))
-        self.assertIn("신호 2건 (2종목) · 가상 매수한 신호 2건", s)
-        self.assertIn("① +6/-6 (+6/-6 60분)\n   오늘 2건 2승 0패 (승률 100%)", s)
-        self.assertIn("④ 3σ (+6/-6 60분 · 3σ)\n   오늘 1건 1승 0패", s)
-        self.assertIn("시간 청산 1 장 마감 청산 1", s)
-        self.assertIn("계좌 $+", s)
         rows = [r for r in self.lines("tr.jsonl") if r["v"] == "①"]
-        u = sum(r["ret"] for r in rows) * 10
-        self.assertIn(f"   누적 1일 · 누적 수익률 {u / 10000 * 100:+.2f}% (${u:+,.0f}) · 승률 100% (2승 0패) · 2건", s)
+        u = sum(r["ret"] for r in rows)
+        r4 = [r for r in self.lines("tr.jsonl") if r["v"] == "④"][0]["ret"]
+        self.assertTrue(s.startswith("🧪 📉 A 바닥 반등 · 11/30 결과\n신호 2건 (2종목) · 매수 2건\n"))
+        self.assertIn(f"[+6/-6]\n오늘 익절 0 · 손절 0 · 시간 청산 1 · 마감 정리 1 · 승률 100% · 합계 {u:+.1f}%\n"
+                      f"누적 익절 0 · 손절 0 · 시간 청산 1 · 마감 정리 1 · 승률 100% · 합계 {u:+.1f}% (11/30부터)", s)
+        self.assertIn(f"[3σ]\n오늘 익절 0 · 손절 0 · 마감 정리 1 · 승률 100% · 합계 {r4:+.1f}%", s)
         self.assertEqual(self.R.open, [])
 
     def test_restart_restores_positions_and_keys(self):
@@ -306,14 +303,13 @@ class RealConfig(Base):
         self.assertEqual(self.lines("sg.jsonl")[-1]["decide"], {"③": "σ 1.5% (2% 이상만)"})
         self.sig("HIGH", 2.00, "10:31", sigma_pct=3.0)
         self.assertEqual(self.held(), ["③"])
-        m = self.sent[-1]
-        self.assertIn("③ σ 2% 이상만  매수 $2.00 → 익절 $2.06 (+3%) / 손절 $1.88 (-6%) · 11:31 시간 청산", m)
-        self.assertEqual(len([x for x in m.splitlines() if "매수 $" in x]), 1)
+        self.assertEqual(self.sent[-1], "🧪 📉 A 바닥 반등 · HIGH 매수 $2.00\n익절 $2.06 (+3%) · 손절 $1.88 (-6%) · 최대 60분")
         self.assertEqual(self.R.describe(), "③ +3/-6 60분 · σ 2%↑")
         self.R.day_end(W["flat"], W, lambda tks, W: {"HIGH": (2.05, "토스")})
-        self.assertIn("신호 2건 (2종목) · 가상 매수한 신호 1건", self.sent[-1])
-        self.assertIn("③ σ 2% 이상만 (+3/-6 60분 · σ 2%↑)\n   오늘 1건 1승 0패", self.sent[-1])
-        self.assertIn("누적 수익률 +0.", self.sent[-1])
+        r = self.lines("tr.jsonl")[0]["ret"]
+        self.assertEqual(self.sent[-1], "🧪 📉 A 바닥 반등 · 11/30 결과\n신호 2건 (2종목) · 매수 1건\n"
+                                        f"오늘 익절 0 · 손절 0 · 마감 정리 1 · 승률 100% · 합계 {r:+.1f}%\n"
+                                        f"누적 익절 0 · 손절 0 · 마감 정리 1 · 승률 100% · 합계 {r:+.1f}% (11/30부터)")
 
     def test_time_filter_rule_shared(self):
         """filter.before_et (지금 설정엔 없음): 모의 reject 와 백테스트 pick 이 같은 vw_core.filter_reason"""
@@ -500,19 +496,20 @@ class Live(Base):
         self.assertTrue({"tp", "sl"} <= {r["why"] for r in bt}, [r["why"] for r in bt])
         dec = {r["tk"]: r["decide"]["B"] for r in self.lines("gsg.jsonl")}
         self.assertEqual(dec, {"G5": "매수", "G4": "매수", "G3": "매수", "G2": "동시 3종목 보유 중", "G1": "동시 3종목 보유 중"})
-        buy = next(m for m in self.sent if m.startswith("🧪 🚀 B 급등 가는 차트 · G5"))
-        self.assertIn("뉴욕 10시 점수 5/5 · 갭 +20%", buy)
-        self.assertIn("✅ 시가 뒤 고점 (29분째)", buy)
-        self.assertIn("B 10시 5점 만점  매수 ", buy)
-        self.assertTrue(buy.splitlines()[-1].startswith("📊 🚀 B 급등 가는 차트 누적: 아직 끝난 거래 없음"))
-        self.assertTrue(any(m.startswith("🧪 🟢 🚀 B 급등 가는 차트 · B 10시 5점 만점 익절 · ") for m in self.sent))
-        end = next(m for m in self.sent if m.startswith("🧪 🚀 B 급등 가는 차트 모의 결과 · 2026-11-30"))
-        self.assertIn("10시 점검: 감시 7종목 · 5점 5 0점 2 · 매수 조건 맞음 5", end)
-        self.assertIn("B 10시 5점 만점 (+3/-6)\n   오늘 3건", end)
-        u = sum(r["ret"] for r in lv) * 10
+        buy = next(m for m in self.sent if m.startswith("🧪 🚀 B 급등 가는 차트 · G5 매수 $"))
+        g5 = next(r for r in lv if r["tk"] == "G5")
+        tp, sl = VC.levels(g5["E"], v)
+        self.assertEqual(buy.splitlines()[1], f"익절 {VL.money(tp)} (+3%) · 손절 {VL.money(sl)} (-6%)")
+        self.assertEqual(len(buy.splitlines()), 2)                                   # 12/11 가독성: 두 줄 (5개 체크는 로그에)
+        self.assertTrue(any(m.startswith("🧪 🚀 B 급등 가는 차트 · ") and " 익절 🟢 +" in m for m in self.sent))
+        end = next(m for m in self.sent if m.startswith("🧪 🚀 B 급등 가는 차트 · 11/30 결과"))
+        n = collections.Counter(r["why"] for r in lv)
         w = sum(r["ret"] > 0 for r in lv)
-        self.assertIn(f"   누적 1일 · 누적 수익률 {u / 100:+.2f}% (${u:+,.0f}) · 승률 {w / 3 * 100:.0f}% ({w}승 {3 - w}패) · 3건", end)
-        self.assertTrue(any(m.startswith("🧪 📉 A 바닥 반등 모의 결과 · 2026-11-30") for m in self.sent))   # A 요약도 따로
+        tail = (f"익절 {n['tp']} · 손절 {n['sl']}" + (f" · 마감 정리 {n['flat']}" if n["flat"] else "")
+                + f" · 승률 {w / 3 * 100:.0f}% · 합계 {sum(r['ret'] for r in lv):+.1f}%")
+        self.assertEqual(end, "🧪 🚀 B 급등 가는 차트 · 11/30 결과\n10시 점검: 감시 7종목 · 5점 5 0점 2 · 매수 조건 맞음 5\n"
+                              f"오늘 {tail}\n누적 {tail} (11/30부터)")
+        self.assertTrue(any(m.startswith("🧪 📉 A 바닥 반등 · 11/30 결과") for m in self.sent))   # A 요약도 따로
 
     def test_ticker_without_data_does_not_stop_minute(self):
         """12/08 09:50~09:59 재현: 감시 종목 중 1분봉이 아직 없는 종목 (빈 표) 이 있어도 A 신호·B 10시 점검이 그대로 돎"""

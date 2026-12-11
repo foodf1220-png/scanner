@@ -7,8 +7,11 @@ monitor.py - 승인된 종목 주문·체결 확인 (크론으로 1분마다). 5
   · APPROVED: 미국 정규장(뉴욕 09:30~16:00, 서머타임·휴장일·조기 폐장 반영)이 아니면 '매수 대기 중' 출력만
       장중이면 토스 달러 예수금·현재가 조회 -> min(승인 금액, 예수금) 으로 살 수 있는 정수 수량
       1주도 못 사면 '매수 불가' 텔레그램 + 저장소에서 삭제
-      살 수 있으면 시장가 매수 -> PENDING(+order_id) 저장 -> '주문 접수' 텔레그램
-  · PENDING: 토스 보유 내역으로 체결 확인 -> OPEN(+매수가·수량) 저장 + '체결 완료' 텔레그램. 아직이면 다음 실행 때
+      살 수 있으면 시장가 매수 -> PENDING(+order_id) 저장 (알림 없음, 로그만 - 12/11 가독성)
+  · PENDING: 토스 보유 내역으로 체결 확인 -> OPEN(+매수가·수량·손절·익절가) 저장 + '✅ 매수 체결' 텔레그램 한 번
+             (체결가·수량·금액 / 익절·손절가 · 시간 청산 시각). 아직이면 다음 실행 때
+  [알림 (12/11 사용자: 텔레그램 가독성)] 거래 하나에 신호(bot.py) -> 체결 -> 결과 세 개만. 주문 접수·조건주문 등록·청산 매도 주문은
+     로그만 (실패·지연은 그대로 ⚠️/⏳ 알림)
   · 체결 확인 -> 손절·익절 SINGLE 시장가 조건주문 2개 (문서 11번) 등록, ID 저장, OPEN
       EXIT_MODE=fl (기본, 사용자 조건): E = 실제 평균 체결가, L = 신호 때 눌림 저점, D = E - L
           손절 = E - D/3 + 수수료 0.2% (당김), 익절 = E + D + 수수료 0.2%
@@ -550,11 +553,9 @@ def handle_approved(token, symbol, pos):
             return
     order_id = result["result"]["orderId"]
     update_position(symbol, status="PENDING", order_id=order_id, ref_price=price, account_seq=account_seq,
-                    order_qty=qty, base_qty=base_qty, base_avg=base_avg, ordered_at=now_iso())
-    log(f"{symbol} 시장가 매수 주문 접수 {qty}주 (주문 {order_id})")
-    cut = f"\n(예수금 한도 때문에 {first_qty}주 → {qty}주로 줄여 주문)" if qty < first_qty else ""
-    send_message(chat, f"🛒 {b(symbol)} 시장가 매수 주문 접수\n\n{qty}주 × ${price:.2f} = ${qty * price:.2f}{cut}\n"
-                       f"체결되면 다시 알려드릴게요.")
+                    order_qty=qty, first_qty=first_qty, base_qty=base_qty, base_avg=base_avg, ordered_at=now_iso())
+    log(f"{symbol} 시장가 매수 주문 접수 {qty}주 × ${price:.2f} (주문 {order_id})"
+        + (f" - 예수금 한도로 {first_qty}주 → {qty}주" if qty < first_qty else ""))   # 12/11 가독성: 알림은 체결 때 한 번
 
 
 def handle_pending(token, symbol, pos):
@@ -575,12 +576,16 @@ def handle_pending(token, symbol, pos):
         buy_price = (qty * avg - base_qty * base_avg) / filled     # 원래 보유분을 뺀 이번 체결 평균가
     else:
         buy_price = avg if avg > 0 else float(pos.get("ref_price") or 0)
-    update_position(symbol, expect="PENDING", status="OPEN", buy_price=round(buy_price, 4), quantity=filled,
-                    filled_at=now_iso())
+    E = round(buy_price, 4)
+    lv = exit_levels(E, pos.get("signal_low"))
+    upd = dict(status="OPEN", buy_price=E, quantity=filled, filled_at=now_iso(), exits_announced=True)
+    if lv:
+        upd.update(SL=lv[0], TP=lv[1])
+    update_position(symbol, expect="PENDING", **upd)
     log(f"{symbol} 체결 완료 {filled:g}주 @ ${buy_price:.4f}")
-    part = f" (주문 {ordered}주 중 일부)" if ordered and filled < ordered else ""
-    send_message(pos["chat_id"], f"🔔 {b(symbol)} 체결 완료!\n\n매수가: ${buy_price:.2f} × {filled:g}주{part}")
-    manage_open(token, symbol, dict(pos, status="OPEN", buy_price=round(buy_price, 4), quantity=filled))
+    send_message(pos["chat_id"], fill_text(symbol, E, filled, int(pos.get("order_qty") or 0), int(pos.get("first_qty") or 0),
+                                           lv, upd["filled_at"]))
+    manage_open(token, symbol, dict(pos, **upd))
 
 
 # ── 손절·익절·장 마감 청산 ────────────────────────────────────────────────────
@@ -590,7 +595,26 @@ def pnl_text(E, px):
 
 
 def usd(x):
-    return f"{'+' if x >= 0 else '-'}${abs(x):.2f}"
+    return f"{'+' if x >= 0 else '-'}${abs(x):,.2f}"
+
+
+def pct1(E, px):
+    return f"{(px / E - 1) * 100:+.1f}%" if E else ""
+
+
+def fill_text(symbol, E, qty, ordered, first_qty, lv, filled_at):
+    """체결 알림 두 줄 (12/11 가독성): 체결가·수량·금액 / 익절·손절가 · 언제 청산되는지"""
+    note = [f"주문 {ordered}주 중 일부"] if ordered and qty < ordered else []
+    if first_qty and ordered and ordered < first_qty:
+        note.append(f"예수금 한도로 {first_qty}주 → {ordered}주")
+    lines = [f"✅ {b(symbol)} 매수 체결 ${fmt_px(E)} × {qty:g}주 (${E * qty:,.2f})" + (f" ({', '.join(note)})" if note else "")]
+    ex = [f"익절 ${fmt_px(lv[1])} ({pct1(E, lv[1])}) · 손절 ${fmt_px(lv[0])} ({pct1(E, lv[0])})"] if lv else []
+    flat = flatten_time(datetime.now(ET))
+    dead = datetime.fromisoformat(filled_at) + timedelta(minutes=MAX_HOLD_MIN) if MAX_HOLD_MIN else None
+    ex.append(f"{dead.astimezone(KST):%H:%M} 시간 청산" if dead and dead < flat else f"{flat.astimezone(KST):%H:%M} 전량 청산")
+    if BE_TRIGGER_PCT < 100:
+        ex.append(f"+{BE_TRIGGER_PCT:g}% 가면 본전 손절")
+    return "\n".join(lines + [" · ".join(ex)])
 
 
 def exit_label(kind, why=""):
@@ -603,22 +627,22 @@ def exit_report(symbol, pos, px, kind, how):
     E, q = float(pos.get("buy_price") or 0), float(pos.get("quantity") or 0)
     d = add_realized(symbol, pos, px)
     label = exit_label(kind, pos.get("close_reason") or "")
+    held = ""
+    if pos.get("filled_at"):
+        held = f" · {(datetime.now(timezone.utc) - datetime.fromisoformat(pos['filled_at'])).total_seconds() / 60:.0f}분"
     if E and px:
         pnl = (px - E) * q
         dot = "🟢" if pnl > 0 else "🔴" if pnl < 0 else "⚪"
-        lines = [f"{dot} <b>{html.escape(label)}</b> · {b(symbol)}   <b>{pnl_text(E, px)}</b>  ({usd(pnl)})",
-                 f"매수 ${fmt_px(E)} → 매도 약 ${fmt_px(px)} · {q:g}주"]
+        lines = [f"{dot} <b>{html.escape(label)}</b> · {b(symbol)} <b>{pct1(E, px)}</b> ({usd(pnl)})",
+                 f"${fmt_px(E)} → ${fmt_px(px)} · {q:g}주{held}"]
     else:
-        lines = [f"⚪ <b>{html.escape(label)}</b> · {b(symbol)}", f"매수 ${fmt_px(E)} · {q:g}주 (매도가 확인 실패 - 토스 앱 확인)"]
-    held = ""
-    if pos.get("filled_at"):
-        held = f"보유 {(datetime.now(timezone.utc) - datetime.fromisoformat(pos['filled_at'])).total_seconds() / 60:.0f}분 · "
-    lines.append(held + html.escape(how))
+        lines = [f"⚪ <b>{html.escape(label)}</b> · {b(symbol)}", f"${fmt_px(E)} · {q:g}주{held} · 매도가 확인 실패 - 토스 앱 확인"]
+    if kind == "other":                                            # 이유가 따로 있는 청산만 (익절·손절·시간·마감은 제목으로 충분)
+        lines.append(html.escape(how))
     if d and d.get("start_eq"):
         r = float(d.get("realized") or 0)
-        lines.append(f"오늘 실현 {usd(r)} ({r / float(d['start_eq']) * 100:+.2f}%) · {int(d.get('wins') or 0)}승 "
-                     f"{int(d.get('losses') or 0)}패")
-    lines.append("<i>수수료 전 추정</i>")
+        lines.append(f"오늘 {usd(r)} ({r / float(d['start_eq']) * 100:+.2f}%) · {int(d.get('wins') or 0)}승 "
+                     f"{int(d.get('losses') or 0)}패 · 수수료 전")
     send_message(pos["chat_id"], "\n".join(lines))
 
 
@@ -752,9 +776,7 @@ def start_close(token, symbol, pos, why, kind="other"):
         price = 0.0
     update_position(symbol, status="CLOSING", close_reason=why, close_kind=kind, sell_order_id=oid, sell_qty=held,
                     closing_at=now_iso(), close_ref_price=price, sl_id=None, tp_id=None)
-    log(f"{symbol} 청산 매도 주문 {held}주 ({why})")
-    send_message(pos["chat_id"], f"⏰ {b(symbol)} {html.escape(exit_label(kind, why))} - 시장가 매도 {held}주"
-                                 + (f" (지금 {pnl_text(E, price)})" if price and E else "") + " · 체결되면 결과 알려드려요")
+    log(f"{symbol} 청산 매도 주문 {held}주 ({why})" + (f" 지금 {pnl_text(E, price)}" if price and E else ""))   # 알림은 결과 때 한 번
 
 
 def resolve_closed(token, symbol, pos):

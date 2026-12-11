@@ -147,7 +147,8 @@ class VWPaper(Research):
         if not bought:
             self.log(f"[{self.title}] {tk} 신호 - 가상 매수 없음 ({'; '.join(lines_v)})")
             return
-        self.send("\n".join(head + lines_v + ["(가상 매매 · 실제 주문 없음)", ""] + self.cum_lines()))
+        self.log(" | ".join(head + lines_v))                           # 자세한 신호 정보는 로그에 (알림은 짧게)
+        self.send(self.buy_text(tk, E, self.open[-len(bought):]))
 
     # ───────── 청산 ─────────
     @staticmethod
@@ -168,17 +169,15 @@ class VWPaper(Research):
         if not done:
             return
         self.save()
-        lines = []
         for r in done:
-            icon = "🟢" if r["ret"] > 0 else "🔴"
-            lines.append(f"🧪 {icon} {self.title} · {self.label(dict(id=r['v'], name=r['name']))} {WHY_KO[r['why']]} · {r['tk']}  "
-                         f"{r['ret']:+.2f}% (${r['ret'] / 100 * self.A['trade_usd']:+,.0f})")
-            lines.append(f"   {money(r['E'])} → {money(r['X'])} · 보유 {r['hold']:.0f}분")
+            self.log(f"[{self.title}] {r['tk']} {r['v']} {WHY_KO[r['why']]} {r['ret']:+.2f}% · {money(r['E'])} → {money(r['X'])} · "
+                     f"보유 {r['hold']:.0f}분")
+        lines = [self.brief_exit(done)]
         for vid in dict.fromkeys(r["v"] for r in done):           # 이번 청산으로 그 버전 매매가 멈췄으면 알림
             v = next((x for x in self.variants if x["id"] == vid), None)
             why = v and VC.account_block(self.A, now, "\0", [], self.today_rows(vid))
             if why and ("쉼" in why or "끝" in why):
-                lines.append(f"   ⏸ {self.label(v)} {why}")
+                lines.append("⏸ " + (f"{v['name']} " if self.multi() else "") + why)
         self.send("\n".join(lines))
 
     def tick(self, now, W, quote, force=False):
@@ -234,35 +233,14 @@ class VWPaper(Research):
                     break
         self._report(done, now)
 
-    # ───────── 누적·장 마감 ─────────
-    def usd(self, rows):
-        return sum(r["ret"] for r in rows) / 100 * self.A["trade_usd"]
-
-    def stat_usd(self, rows):
-        return self.stat(rows) + (f" · 계좌 ${self.usd(rows):+,.0f}" if rows else "")
-
-    def cum_text(self, rows):
-        """누적 수익률 (계좌 기준: 거래당 금액으로 번 $ / 계좌) · 승률"""
-        if not rows:
-            return "거래 없음"
-        u, w = self.usd(rows), sum(r["ret"] > 0 for r in rows)
-        return (f"누적 수익률 {u / self.A['capital'] * 100:+.2f}% (${u:+,.0f}) · 승률 {w / len(rows) * 100:.0f}% "
-                f"({w}승 {len(rows) - w}패) · {len(rows)}건")
-
-    def cum_lines(self):
-        hist = self.history()
-        if not hist:
-            return [f"📊 {self.title} 누적: 아직 끝난 거래 없음 (첫 청산부터 표시)"]
-        first = min(r["day"] for r in hist)
-        lines = [f"📊 {self.title} 누적 ({first[5:].replace('-', '/')}부터 · 계좌 ${self.A['capital']:,.0f} · "
-                 f"거래당 ${self.A['trade_usd']:,.0f})"]
-        for v in self.variants:
-            lines.append(f"{self.label(v)}  {self.cum_text([r for r in hist if r['v'] == v['id']])}")
-        return lines
-
+    # ───────── 장 마감 ─────────
     def day_note(self):
-        """하루 요약에 덧붙일 줄 (B 는 10시 점검 결과)"""
-        return []
+        """하루 요약 제목 아래 한 줄 (A: 신호·매수 수 / B: 10시 점검 결과)"""
+        if not self.signals:
+            return ["오늘 신호 없음"]
+        tks = collections.Counter(s["tk"] for s in self.signals)
+        nb = sum(1 for s in self.signals if s.get("bought"))
+        return [f"신호 {len(self.signals)}건 ({len(tks)}종목) · 매수 {nb}건"]
 
     def day_end(self, now, W, quote):
         self.tick(now, W, quote, force=True)
@@ -270,25 +248,7 @@ class VWPaper(Research):
             self.close(p, p["E"], "flat", now)
             self.log(f"[{self.title}] {p['tk']} 마감 가격 확인 불가 - 진입가로 정리")
         self.save()
-        hist = self.history()
-        today = [r for r in hist if r["day"] == self.day]
-        days = sorted({r["day"] for r in hist})
-        tks = collections.Counter(s["tk"] for s in self.signals)
-        nb = sum(1 for s in self.signals if s.get("bought"))
-        lines = [f"🧪 {self.title} 모의 결과 · {self.day}",
-                 (f"신호 {len(self.signals)}건 ({len(tks)}종목) · 가상 매수한 신호 {nb}건" if self.signals else "오늘은 신호 없음"),
-                 *self.day_note(), ""]
-        for v in self.variants:
-            t = [r for r in today if r["v"] == v["id"]]
-            a = [r for r in hist if r["v"] == v["id"]]
-            why = collections.Counter(r["why"] for r in t)
-            lines.append(f"{self.label(v)} ({self.exit_text(v)})")
-            lines.append(f"   오늘 {self.stat_usd(t)}" + (" · " + " ".join(f"{WHY_KO[k]} {why[k]}" for k in ("tp", "sl", "time", "flat")
-                                                                  if why[k]) if t else ""))
-            lines.append(f"   누적 {len(days)}일 · {self.cum_text(a)}")
-        lines += ["", f"(가상 매매 · 계좌 ${self.A['capital']:,.0f} 거래당 ${self.A['trade_usd']:,.0f} · 수수료 {self.fee * 100:g}%·"
-                      f"슬리피지 반영 · 실제 주문 없음)"]
-        self.send("\n".join(lines))
+        self.send(self.brief_day_end(self.day_note()))
 
 
 class GoPaper(VWPaper):
