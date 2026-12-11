@@ -304,14 +304,14 @@ class LiveHook(unittest.TestCase):
         self.assertEqual(self.bot.research.open, [])
 
 
-LIVE_CFG = BC.load_config()                                            # bf_config 그대로 (2026-12-11~ 🚩 Bull Flag 모의)
+LIVE_CFG = BC.load_config()                                            # bf_config 그대로 (2026-12-11~ 🚩 깃발 +5 모의)
 MULTI_CFG = json.loads(json.dumps(LIVE_CFG))                           # 버전 2개일 때 알림 모양 (12/11 오전 기본 + 공격형 그대로)
 MULTI_CFG["research"]["variants"].append({"id": "공격", "name": "공격형", "tp_pct": 15.0, "sl_pct": 4.0, "filter": {}})
 
 
 class BullFlagPaper(Base):
     """2026-12-11 사용자: '실전은 A형으로만, Bull Flag 는 모의 매매로' + 텔레그램 가독성.
-    🚩 Bull Flag 모의 = 기본 +5/-5 (12/10 까지 실전 설정) 하나. 공격형 +15/-4 는 12/11 오후 '모의 매매에서 빼줘' 로 뺌.
+    🚩 깃발 +5 모의 = 기본 +5/-5 (12/10 까지 실전 설정) 하나. 공격형 +15/-4 는 12/11 오후 '모의 매매에서 빼줘' 로 뺌.
     알림: 매수 = 제목 + 익절·손절 한 줄 / 청산 = 결과·수익률 한 줄 + 누적 / 장 마감 = 오늘·누적 (익절·손절·승률·합계)"""
 
     def make(self, cfg=LIVE_CFG, state="st.json"):
@@ -322,7 +322,7 @@ class BullFlagPaper(Base):
 
     def test_config(self):
         r = LIVE_CFG["research"]
-        self.assertEqual((r["enabled"], r["title"], r["brief"], r["price_ranges"], r["fee_pct"]), (True, "🚩 Bull Flag", True, [], 0.1))
+        self.assertEqual((r["enabled"], r["title"], r["brief"], r["price_ranges"], r["fee_pct"]), (True, "🚩 깃발 +5", True, [], 0.1))
         self.assertEqual([(v["id"], v["name"], v["tp_pct"], v["sl_pct"], v["filter"]) for v in r["variants"]],
                          [("기본", "기본", 5.0, 5.0, {})])
         self.assertEqual((LIVE_CFG["tp_pct"], LIVE_CFG["sl_pct"], LIVE_CFG["entry_mode"], LIVE_CFG["live_orders"]),
@@ -335,7 +335,7 @@ class BullFlagPaper(Base):
         self.assertAlmostEqual(b["E"], 2.004)
         self.assertEqual((b["TP"], b["SL"]), (FC.round_near(2.004 * 1.05), FC.round_near(2.004 * 0.95)))
         m = FC.money
-        self.assertEqual(self.sent[-1], f"🧪 🚩 Bull Flag · KYNB 매수 $2.00\n"
+        self.assertEqual(self.sent[-1], f"🧪 🚩 깃발 +5 · KYNB 매수 $2.00\n"
                                         f"익절 {m(b['TP'])} (+5%) · 손절 {m(b['SL'])} (-5%)")
 
     def test_exit_message(self):
@@ -344,7 +344,7 @@ class BullFlagPaper(Base):
         self.tick("10:05")
         self.assertEqual(self.held(), [])
         r = self.rows("기본")[0]["ret"]
-        self.assertEqual(self.sent[-1], f"🧪 🚩 Bull Flag · KYNB 익절 🟢 {r:+.1f}%\n"
+        self.assertEqual(self.sent[-1], f"🧪 🚩 깃발 +5 · KYNB 익절 🟢 {r:+.1f}%\n"
                                         f"누적 익절 1 · 손절 0 · 승률 100% · 합계 {r:+.1f}%")
 
     def test_old_aggressive_rows_not_counted(self):
@@ -355,7 +355,7 @@ class BullFlagPaper(Base):
         self.px["AAA"] = 1.89
         self.tick("10:05")
         r = self.rows("기본")[0]["ret"]
-        self.assertEqual(self.sent[-1], f"🧪 🚩 Bull Flag · AAA 손절 🔴 {r:+.1f}%\n"
+        self.assertEqual(self.sent[-1], f"🧪 🚩 깃발 +5 · AAA 손절 🔴 {r:+.1f}%\n"
                                         f"누적 익절 0 · 손절 1 · 승률 0% · 합계 {r:+.1f}%")
 
     def test_day_end(self):
@@ -366,13 +366,13 @@ class BullFlagPaper(Base):
         self.R.day_end(W["flat"], W, self.quote)                       # 남은 것은 05:30 그 가격으로 정리
         self.assertEqual(sorted(r["why"] for r in self.rows()), ["flat", "tp"])
         tot = sum(r["ret"] for r in self.rows())
-        self.assertEqual(self.sent[-1], "🧪 🚩 Bull Flag · 11/30 결과\n"
+        self.assertEqual(self.sent[-1], "🧪 🚩 깃발 +5 · 11/30 결과\n"
                                         f"오늘 익절 1 · 손절 0 · 마감 정리 1 · 승률 100% · 합계 {tot:+.1f}%\n"
                                         f"누적 익절 1 · 손절 0 · 마감 정리 1 · 승률 100% · 합계 {tot:+.1f}% (11/30부터)")
 
     def test_day_end_no_trades(self):
         self.R.day_end(W["flat"], W, self.quote)
-        self.assertEqual(self.sent[-1], "🧪 🚩 Bull Flag · 11/30 결과\n오늘 신호 없음\n오늘 매매 없음\n누적 매매 없음")
+        self.assertEqual(self.sent[-1], "🧪 🚩 깃발 +5 · 11/30 결과\n오늘 신호 없음\n오늘 매매 없음\n누적 매매 없음")
 
     def test_live_signals_only(self):
         """진입가 범위 밖 신호(BF_RESEARCH)는 안 생김: price_ranges [] -> bf_live 가 연구 전용 범위를 안 봄"""
@@ -397,7 +397,7 @@ class MultiVariantBrief(Base):
         b, a = self.R.open
         self.assertEqual((b["v"], a["v"]), ("기본", "공격"))
         m = FC.money
-        self.assertEqual(self.sent[-1], f"🧪 🚩 Bull Flag · KYNB 매수 $2.00\n"
+        self.assertEqual(self.sent[-1], f"🧪 🚩 깃발 +5 · KYNB 매수 $2.00\n"
                                         f"기본: 익절 {m(b['TP'])} (+5%) · 손절 {m(b['SL'])} (-5%)\n"
                                         f"공격형: 익절 {m(a['TP'])} (+15%) · 손절 {m(a['SL'])} (-4%)")
 
@@ -407,18 +407,18 @@ class MultiVariantBrief(Base):
         self.tick("10:05")
         self.assertEqual(self.held(), ["공격"])
         r = self.rows("기본")[0]["ret"]
-        self.assertEqual(self.sent[-1], f"🧪 🚩 Bull Flag · KYNB 익절 🟢 {r:+.1f}% (기본)\n"
+        self.assertEqual(self.sent[-1], f"🧪 🚩 깃발 +5 · KYNB 익절 🟢 {r:+.1f}% (기본)\n"
                                         f"기본 누적 익절 1 · 손절 0 · 승률 100% · 합계 {r:+.1f}%")
         self.px["KYNB"] = 1.92                                          # 공격형 손절 (-4%)
         self.tick("10:06")
         r = self.rows("공격")[0]
         self.assertEqual(r["why"], "sl")
-        self.assertEqual(self.sent[-1], f"🧪 🚩 Bull Flag · KYNB 손절 🔴 {r['ret']:+.1f}% (공격형)\n"
+        self.assertEqual(self.sent[-1], f"🧪 🚩 깃발 +5 · KYNB 손절 🔴 {r['ret']:+.1f}% (공격형)\n"
                                         f"공격형 누적 익절 0 · 손절 1 · 승률 0% · 합계 {r['ret']:+.1f}%")
 
     def test_day_end_no_trades(self):
         self.R.day_end(W["flat"], W, self.quote)
-        self.assertEqual(self.sent[-1], "🧪 🚩 Bull Flag · 11/30 결과\n오늘 신호 없음\n"
+        self.assertEqual(self.sent[-1], "🧪 🚩 깃발 +5 · 11/30 결과\n오늘 신호 없음\n"
                                         "[기본]\n오늘 매매 없음\n누적 매매 없음\n[공격형]\n오늘 매매 없음\n누적 매매 없음")
 
 

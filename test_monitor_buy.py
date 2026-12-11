@@ -283,10 +283,10 @@ class BotText(unittest.TestCase):
                     gap=31.2, vwap=2.62, sigma_pct=2.5, dist_sigma=2.6, chg=25.0, rvol=None, block=None)
 
     def test_signal_text(self):
-        self.assertEqual(self.B.signal_text(self.vw()), "📉 A 바닥 반등 · <b>CODX</b> $2.45 · 00:30\nVWAP 아래 2.6σ 반등 · 갭 +31%")
+        self.assertEqual(self.B.signal_text(self.vw()), "😊 반등 +4 · <b>CODX</b> $2.45 · 00:30\nVWAP 아래 2.6σ 반등 · 갭 +31%")
         bf = dict(strategy="BF", tk="MOBX", px=2.2, t_detect=self.vw()["t_detect"], trigger=2.19, pole_pct=6.5, pb_bars=1, L=2.1)
-        self.assertEqual(self.B.signal_text(bf), "🚩 Bull Flag · <b>MOBX</b> $2.20 · 00:30\n기준가 $2.19 돌파 · 깃대 +6.5% · 눌림 1봉")
-        self.assertEqual(self.B.strategy_line(), "실전 📉 A 바닥 반등 · 익절 +4% / 손절 -6% · 최대 60분")
+        self.assertEqual(self.B.signal_text(bf), "🚩 깃발 · <b>MOBX</b> $2.20 · 00:30\n기준가 $2.19 돌파 · 깃대 +6.5% · 눌림 1봉")
+        self.assertEqual(self.B.strategy_line(), "실전 😊 반등 +4 · 익절 +4% / 손절 -6% · 최대 60분")
 
     def test_auto_approve_one_line(self):
         urllib.request.urlopen = FakeToss(3445.35, 2.45).urlopen
@@ -295,7 +295,7 @@ class BotText(unittest.TestCase):
         self.B.auto_approve(st, "1", 99)
         text, buttons = self.edits[-1]
         amount = round(3445.35 * 0.48, 2)
-        self.assertEqual(text, "📉 A 바닥 반등 · <b>CODX</b> $2.45 · 00:30\nVWAP 아래 2.6σ 반등 · 갭 +31%\n"
+        self.assertEqual(text, "😊 반등 +4 · <b>CODX</b> $2.45 · 00:30\nVWAP 아래 2.6σ 반등 · 갭 +31%\n"
                                f"🤖 자동 매수 <b>${amount:,.2f}</b> (계좌 48%) · 약 {int(amount // 2.45)}주 · 1/2종목")
         self.assertEqual(buttons, [[{"text": "❌ 승인 취소", "callback_data": "cancel:CODX"}]])
         self.assertEqual(store.load_positions()["CODX"]["status"], "APPROVED")

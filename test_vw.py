@@ -152,10 +152,10 @@ class Core(unittest.TestCase):
         v = CFG["research"]["variants"]
         self.assertEqual([(x["id"], x["name"], x["tp_pct"], x["sl_pct"], x["hold_min"], VC.sigma_of(x, P), x["filter"]["min_sigma_pct"])
                           for x in v], [("③", "σ 2% 이상만", 3, 6, 60, 2.5, 2.0)])          # 12/09 사용자: 익절 +3
-        self.assertEqual(CFG["title"], "📉 A 바닥 반등")
+        self.assertEqual(CFG["title"], "😊 반등 +3")
         g = CFG["go"]
         self.assertEqual((g["enabled"], g["title"], g["variants"]),
-                         (True, "🚀 B 급등 가는 차트", [{"id": "B", "name": "10시 5점 만점", "tp_pct": 3.0, "sl_pct": 6.0, "hold_min": 0}]))
+                         (True, "🚀 급등 +3", [{"id": "B", "name": "10시 5점 만점", "tp_pct": 3.0, "sl_pct": 6.0, "hold_min": 0}]))
         G = GC.go_cfg(CFG)
         self.assertEqual((G["check_et"], G["score_min"], G["hi_after_min"], G["above_vwap_pct"], G["range_pos_min"], G["gap_min_pct"],
                           G["min_price"], G["min_dollar_vol"]), ("10:00", 5, 10, 70.0, 0.6, 10.0, 1.0, 1e6))
@@ -174,8 +174,20 @@ class Core(unittest.TestCase):
         """12/11 사용자: 실전 = A, 익절 +4. 서버 bot.env 도 ACCEPT_STRATEGY=VW · TP_PCT=4 · SL_PCT=6 · MAX_HOLD_MIN=60 (같아야 함)"""
         L = CFG["live"]
         self.assertEqual((L["enabled"], L["strategy"], L["name"], L["tp_pct"], L["sl_pct"], L["hold_min"], VC.sigma_of(L, P),
-                          L["filter"]), (True, "VW", "📉 A 바닥 반등", 4.0, 6.0, 60, 2.5, {"min_sigma_pct": 2.0}))
+                          L["filter"]), (True, "VW", "😊 반등 +4", 4.0, 6.0, 60, 2.5, {"min_sigma_pct": 2.0}))
         self.assertEqual(VL.QUEUE, os.path.join(FC.STATE_DIR, "fl_signal_queue.jsonl"))
+
+    def test_name_shows_tp(self):
+        """12/11 사용자 이름 (한눈에): 이모지 + 두 글자 + 익절 %. 익절을 바꾸면 이름 숫자도 같이 바꿔야 함
+        (실전 봇 이름은 bot.env TP_PCT 로 자동 - toss/bot.py strat_name)"""
+        import bf_core as BC
+        bf = BC.load_config()["research"]
+        for name, tp in [(CFG["title"], CFG["research"]["variants"][0]["tp_pct"]), (CFG["live"]["name"], CFG["live"]["tp_pct"]),
+                         (CFG["go"]["title"], CFG["go"]["variants"][0]["tp_pct"]), (bf["title"], bf["variants"][0]["tp_pct"])]:
+            self.assertTrue(name.endswith(f" +{tp:g}"), (name, tp))
+        self.assertEqual([CFG["title"], CFG["live"]["name"], CFG["go"]["title"], bf["title"]],
+                         ["😊 반등 +3", "😊 반등 +4", "🚀 급등 +3", "🚩 깃발 +5"])
+        self.assertEqual((len(CFG["research"]["variants"]), len(CFG["go"]["variants"]), len(bf["variants"])), (1, 1, 1))
 
 
 class Base(unittest.TestCase):
@@ -219,7 +231,7 @@ class Paper(Base):
         self.assertAlmostEqual(p1["E"], 2.004)
         self.assertEqual((p1["TP"], p1["SL"], p1["hold"]), (2.12, 1.88, 60))
         self.assertEqual((p2["TP"], p2["SL"]), (2.08, 1.86))
-        self.assertEqual(self.sent[-1], "🧪 📉 A 바닥 반등 · AAA 매수 $2.00\n"          # 12/11 가독성: 제목 + 버전마다 한 줄
+        self.assertEqual(self.sent[-1], "🧪 😊 반등 +3 · AAA 매수 $2.00\n"          # 12/11 가독성: 제목 + 버전마다 한 줄
                                         "+6/-6: 익절 $2.12 (+6%) · 손절 $1.88 (-6%) · 최대 60분\n"
                                         "원안 +4/-7: 익절 $2.08 (+4%) · 손절 $1.86 (-7%) · 최대 60분\n"
                                         "σ 2% 이상만: 익절 $2.12 (+6%) · 손절 $1.88 (-6%) · 최대 60분")
@@ -237,7 +249,7 @@ class Paper(Base):
         q = lambda tks, W: {tk: (1.88, "토스") for tk in tks}                       # ①③④ 손절가 $1.88 (② 는 $1.86 이라 그대로)
         self.R.tick(t_of("10:40"), W, q, force=True)
         self.assertIn("⏸ +6/-6 3연속 손실 - 뉴욕 11:10까지 쉼", self.sent[-1])        # 3 x -$66 = -$197 (아직 -2% 아님)
-        self.assertIn("🧪 📉 A 바닥 반등 · A1 손절 🔴 -6.6% (+6/-6)", self.sent[-1])
+        self.assertIn("🧪 😊 반등 +3 · A1 손절 🔴 -6.6% (+6/-6)", self.sent[-1])
         self.assertIn("+6/-6 누적 익절 0 · 손절 3 · 승률 0% · 합계 -19.7%", self.sent[-1])
         self.assertEqual(self.held(), ["②", "②", "②"])
         self.sig("B1", 2.0, "10:50")
@@ -279,7 +291,7 @@ class Paper(Base):
         rows = [r for r in self.lines("tr.jsonl") if r["v"] == "①"]
         u = sum(r["ret"] for r in rows)
         r4 = [r for r in self.lines("tr.jsonl") if r["v"] == "④"][0]["ret"]
-        self.assertTrue(s.startswith("🧪 📉 A 바닥 반등 · 11/30 결과\n신호 2건 (2종목) · 매수 2건\n"))
+        self.assertTrue(s.startswith("🧪 😊 반등 +3 · 11/30 결과\n신호 2건 (2종목) · 매수 2건\n"))
         self.assertIn(f"[+6/-6]\n오늘 익절 0 · 손절 0 · 시간 청산 1 · 마감 정리 1 · 승률 100% · 합계 {u:+.1f}%\n"
                       f"누적 익절 0 · 손절 0 · 시간 청산 1 · 마감 정리 1 · 승률 100% · 합계 {u:+.1f}% (11/30부터)", s)
         self.assertIn(f"[3σ]\n오늘 익절 0 · 손절 0 · 마감 정리 1 · 승률 100% · 합계 {r4:+.1f}%", s)
@@ -303,11 +315,11 @@ class RealConfig(Base):
         self.assertEqual(self.lines("sg.jsonl")[-1]["decide"], {"③": "σ 1.5% (2% 이상만)"})
         self.sig("HIGH", 2.00, "10:31", sigma_pct=3.0)
         self.assertEqual(self.held(), ["③"])
-        self.assertEqual(self.sent[-1], "🧪 📉 A 바닥 반등 · HIGH 매수 $2.00\n익절 $2.06 (+3%) · 손절 $1.88 (-6%) · 최대 60분")
+        self.assertEqual(self.sent[-1], "🧪 😊 반등 +3 · HIGH 매수 $2.00\n익절 $2.06 (+3%) · 손절 $1.88 (-6%) · 최대 60분")
         self.assertEqual(self.R.describe(), "③ +3/-6 60분 · σ 2%↑")
         self.R.day_end(W["flat"], W, lambda tks, W: {"HIGH": (2.05, "토스")})
         r = self.lines("tr.jsonl")[0]["ret"]
-        self.assertEqual(self.sent[-1], "🧪 📉 A 바닥 반등 · 11/30 결과\n신호 2건 (2종목) · 매수 1건\n"
+        self.assertEqual(self.sent[-1], "🧪 😊 반등 +3 · 11/30 결과\n신호 2건 (2종목) · 매수 1건\n"
                                         f"오늘 익절 0 · 손절 0 · 마감 정리 1 · 승률 100% · 합계 {r:+.1f}%\n"
                                         f"누적 익절 0 · 손절 0 · 마감 정리 1 · 승률 100% · 합계 {r:+.1f}% (11/30부터)")
 
@@ -496,20 +508,20 @@ class Live(Base):
         self.assertTrue({"tp", "sl"} <= {r["why"] for r in bt}, [r["why"] for r in bt])
         dec = {r["tk"]: r["decide"]["B"] for r in self.lines("gsg.jsonl")}
         self.assertEqual(dec, {"G5": "매수", "G4": "매수", "G3": "매수", "G2": "동시 3종목 보유 중", "G1": "동시 3종목 보유 중"})
-        buy = next(m for m in self.sent if m.startswith("🧪 🚀 B 급등 가는 차트 · G5 매수 $"))
+        buy = next(m for m in self.sent if m.startswith("🧪 🚀 급등 +3 · G5 매수 $"))
         g5 = next(r for r in lv if r["tk"] == "G5")
         tp, sl = VC.levels(g5["E"], v)
         self.assertEqual(buy.splitlines()[1], f"익절 {VL.money(tp)} (+3%) · 손절 {VL.money(sl)} (-6%)")
         self.assertEqual(len(buy.splitlines()), 2)                                   # 12/11 가독성: 두 줄 (5개 체크는 로그에)
-        self.assertTrue(any(m.startswith("🧪 🚀 B 급등 가는 차트 · ") and " 익절 🟢 +" in m for m in self.sent))
-        end = next(m for m in self.sent if m.startswith("🧪 🚀 B 급등 가는 차트 · 11/30 결과"))
+        self.assertTrue(any(m.startswith("🧪 🚀 급등 +3 · ") and " 익절 🟢 +" in m for m in self.sent))
+        end = next(m for m in self.sent if m.startswith("🧪 🚀 급등 +3 · 11/30 결과"))
         n = collections.Counter(r["why"] for r in lv)
         w = sum(r["ret"] > 0 for r in lv)
         tail = (f"익절 {n['tp']} · 손절 {n['sl']}" + (f" · 마감 정리 {n['flat']}" if n["flat"] else "")
                 + f" · 승률 {w / 3 * 100:.0f}% · 합계 {sum(r['ret'] for r in lv):+.1f}%")
-        self.assertEqual(end, "🧪 🚀 B 급등 가는 차트 · 11/30 결과\n10시 점검: 감시 7종목 · 5점 5 0점 2 · 매수 조건 맞음 5\n"
+        self.assertEqual(end, "🧪 🚀 급등 +3 · 11/30 결과\n10시 점검: 감시 7종목 · 5점 5 0점 2 · 매수 조건 맞음 5\n"
                               f"오늘 {tail}\n누적 {tail} (11/30부터)")
-        self.assertTrue(any(m.startswith("🧪 📉 A 바닥 반등 · 11/30 결과") for m in self.sent))   # A 요약도 따로
+        self.assertTrue(any(m.startswith("🧪 😊 반등 +3 · 11/30 결과") for m in self.sent))   # A 요약도 따로
 
     def test_ticker_without_data_does_not_stop_minute(self):
         """12/08 09:50~09:59 재현: 감시 종목 중 1분봉이 아직 없는 종목 (빈 표) 이 있어도 A 신호·B 10시 점검이 그대로 돎"""

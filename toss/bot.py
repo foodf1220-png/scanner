@@ -4,7 +4,7 @@ bot.py - 토스 자동매수 봇 (실전 신호 → 자동 승인 → monitor.py
 
 [흐름]
   1. 신호 프로그램이 매수 신호를 낼 때마다 state/fl_signal_queue.jsonl 에 한 줄 기록
-     2026-12-11~ 실전 = 📉 A 바닥 반등 (vw_live.py, strategy=VW, bot.env ACCEPT_STRATEGY=VW). Bull Flag 는 모의로 감 (이 파일에 안 씀)
+     2026-12-11~ 실전 = 😊 반등 +4 (A 바닥 반등, vw_live.py, strategy=VW, bot.env ACCEPT_STRATEGY=VW). Bull Flag 는 모의로 감 (이 파일에 안 씀)
      알림 (12/11 가독성): 신호 두 줄 (전략 · 종목 가격 · 시각 / 이유) + 자동 매수 한 줄 (금액 · 비중 · 주수 · 자리)
   2. bot.py 가 새 줄을 읽음 (2분 넘게 지난 신호는 무시)
   3. 토스 API: 토큰 → 계좌 → 달러 예수금 (+ 현재가) 조회 (toss_api_docs.md 규격)
@@ -51,7 +51,7 @@ HERE           = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE     = os.path.join(HERE, "bot_state.json")
 SIGNAL_QUEUE   = os.environ.get("FL_SIGNAL_QUEUE", "/home/ubuntu/scanner/state/fl_signal_queue.jsonl")
 ACCEPT         = {x.strip() for x in os.environ.get("ACCEPT_STRATEGY", "BF").split(",") if x.strip()}   # 실전으로 받을 전략
-STRATEGY_NAME  = {"BF": "🚩 Bull Flag", "FL": "FL", "VW": "📉 A 바닥 반등"}    # VW = vw_live.py A (12/11~ 실전)
+STRATEGY_NAME  = {"BF": "🚩 깃발", "FL": "FL", "VW": "😊 반등"}    # VW = vw_live.py A (12/11~ 실전). 이름 뒤 익절 % 는 strat_name
 MONITOR_LOG    = os.environ.get("MONITOR_LOG", "/home/ubuntu/monitor.log")
 
 MAX_POSITIONS      = int(os.environ.get("MAX_POSITIONS", "3"))
@@ -224,9 +224,18 @@ def account_plan(buying_power, positions):
                 amount=round(max(0.0, min(per_stock, spendable)), 2))
 
 
+def strat_name(code):
+    """전략 이름 (12/11 사용자: 한눈에 - 이모지 + 두 글자 + 익절 %). 실전으로 받는 전략이면 bot.env TP_PCT 를 붙임 -> '😊 반등 +4'"""
+    name = STRATEGY_NAME.get(code, code)
+    tp = os.environ.get("TP_PCT")
+    if code in ACCEPT and tp and os.environ.get("EXIT_MODE", "fl").lower() == "pct":
+        name += f" +{float(tp):g}"
+    return name
+
+
 def strategy_line():
     """실전 전략 · 익절·손절·최대 보유 (서버 bot.env - monitor.py 가 쓰는 값 그대로)"""
-    names = " + ".join(STRATEGY_NAME.get(a, a) for a in sorted(ACCEPT))
+    names = " + ".join(strat_name(a) for a in sorted(ACCEPT))
     tp, sl = os.environ.get("TP_PCT"), os.environ.get("SL_PCT")
     hold = float(os.environ.get("MAX_HOLD_MIN") or 0)
     ex = f" · 익절 +{tp}% / 손절 -{sl}%" if os.environ.get("EXIT_MODE", "fl").lower() == "pct" and tp and sl else ""
@@ -235,11 +244,11 @@ def strategy_line():
 
 def signal_text(s):
     """신호 두 줄 (12/11 가독성): 전략 · 종목 가격 · 한국 시각 / 왜 샀는지. 익절·손절가는 체결 알림(monitor.py)에"""
-    strat = STRATEGY_NAME.get(s.get("strategy", "FL"), s.get("strategy", "FL"))
+    strat = strat_name(s.get("strategy", "FL"))
     lines = [f"{strat} · <b>{html.escape(s['tk'])}</b> {money(s['px'])} · {ts(s['t_detect']).astimezone(KST):%H:%M}"]
-    if s.get("dist_sigma") is not None:                      # 📉 A 바닥 반등 (vw_live.py)
+    if s.get("dist_sigma") is not None:                      # 😊 반등 (vw_live.py A)
         lines.append(f"VWAP 아래 {s['dist_sigma']:.1f}σ 반등 · 갭 +{s.get('gap') or 0:.0f}%")
-    elif s.get("trigger"):                                   # 🚩 Bull Flag (bf_live.py)
+    elif s.get("trigger"):                                   # 🚩 깃발 = Bull Flag (bf_live.py)
         lines.append(f"기준가 {money(s['trigger'])} 돌파 · 깃대 +{s.get('pole_pct', 0):.1f}% · 눌림 {s.get('pb_bars', 0)}봉")
     return "\n".join(lines)
 

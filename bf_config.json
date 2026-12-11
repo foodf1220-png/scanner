@@ -80,7 +80,7 @@
   "vol_shadow": {"enabled": true, "min_ratio": 0.4, "lookback": 20, "min_prev": 5},
   "research": {
     "enabled": true,
-    "title": "🚩 Bull Flag",
+    "title": "🚩 깃발 +5",
     "brief": true,
     "fee_pct": 0.1,
     "tick_sec": 4,
