@@ -75,6 +75,7 @@ class CloseEntry(Harness, unittest.TestCase):
         """12/10 사용자 '돌파 순간 매수로 바꿔서 실전 매매 해보자'"""
         self.assertEqual((CFG["entry_mode"], CFG["max_chase_pct"], CFG["tp_pct"], CFG["sl_pct"]), ("touch", 0.5, 5.0, 5.0))
         self.assertEqual(CFG["close_chase_pct"], 1.5)                                  # close 로 되돌릴 때 값
+        self.assertIs(CFG["live_orders"], False)                                       # 12/11 사용자: 실전은 A (vw_live, VW)
         self.assertEqual((CFG["pb_min_bars"], CFG["pb_max_bars"]), (1, 5))
         self.assertEqual(FC.clk(W["buy_start"]), "09:30ET(23:30KST)")                # 한국 22:30 = 겨울엔 개장 전 -> 개장부터
         self.assertEqual(FC.clk(W["buy_end"]), "15:00ET(05:00KST)")                  # 12/09 사용자: 22:30~05:00
@@ -300,6 +301,17 @@ class VolShadow(unittest.TestCase):
         self.assertIn("KYNB", msg[0]["text"])
         self.assertIn("0.20배 ❌ 안 샀을 것", msg[0]["text"])
         self.assertIn("걸렀을 것 1건", msg[0]["text"])
+        self.assertTrue(msg[0]["text"].startswith("📊 <b>Bull Flag 돌파 거래량 기록</b> (실전 주문 안 함 · 기록만)"))   # 12/11~ 실전은 A
+        self.assertIn("오늘 Bull Flag 신호 1건 중", msg[0]["text"])
+        self.bot.c = dict(self.bot.c, live_orders=True)                  # Bull Flag 실전으로 되돌리면 예전 문구
+        BL._pb = lambda: PB
+        try:
+            self.bot.vol_review(W)
+        finally:
+            BL._pb = orig
+        msg = [x for x in self.lines(BL.QUEUE) if x["strategy"] == "BF_PAPER_RESULT"]
+        self.assertTrue(msg[-1]["text"].startswith("📊 <b>돌파 거래량 기록</b> (기록만 · 매매는 그대로)"))
+        self.assertIn("오늘 실전 신호 1건 중", msg[-1]["text"])
 
     def test_day_end_no_signal_no_message(self):
         self.bot.vol_review(W)

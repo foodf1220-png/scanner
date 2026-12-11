@@ -1,8 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-vw_live.py - VWAP 2.5σ 양봉 모의매매 (서버 vw-paper.service, 평일 뉴욕 09:22 시작 ~ 15:58 정리 뒤 종료). 실제 주문 없음
+vw_live.py - VWAP 2.5σ 양봉 모의매매 (서버 vw-paper.service, 평일 뉴욕 09:22 시작 ~ 15:58 정리 뒤 종료)
 2026-12-08 사용자 지정: C자리 모의(cz_live.py)를 끄고 이걸로 교체, 손익절 +6/-6. 판단은 vw_core (백테스트와 같은 코드)
-실전(bf_live.py -> bot.py -> monitor.py)과 따로 도는 프로그램 -> 오류·지연이 실전에 영향 없음
+[실전] 2026-12-11 사용자: 실전 매매를 Bull Flag → A 바닥 반등으로. vw_config live 조건 (2.5σ · σ 2% 이상) 맞는 A 신호를
+       state/fl_signal_queue.jsonl 에 strategy=VW 로 씀 (모의보다 먼저, 모의 계좌 규칙과 무관) -> bot.py (ACCEPT_STRATEGY=VW)
+       토스 시장가 자동매수 -> monitor.py 익절 +4 / 손절 -6 / 60분 시간 청산 (서버 bot.env TP_PCT·SL_PCT·MAX_HOLD_MIN).
+       실전 계좌 규칙 (동시 2종목·48%·하루 -4%) 은 bot.py·monitor.py. bf_live.py (Bull Flag) 신호는 bot.py 가 이제 안 받음
 
 [흐름]
   검색 (2분마다, 야후 전 종목): 시가 / 전일 종가 >= 1.10 (갭 +10%) · 현재가 $0.8 이상 보통주 -> 감시
@@ -21,6 +24,7 @@ vw_live.py - VWAP 2.5σ 양봉 모의매매 (서버 vw-paper.service, 평일 뉴
        python vw_live.py --check  최근 장으로 검색·판단 한 번 (알림·기록 없음)
 """
 import collections
+import json
 import os
 import sys
 import time
@@ -32,9 +36,10 @@ import fl_core as FC
 import go_core as GC
 import vw_core as VC
 from bf_research import WHY_KO, Research
-from fl_core import KST_S, clk, day_windows, iso, money, now_et
+from fl_core import KST_S, clk, day_windows, iso, money, now_et, round_near
 from toss_quote import TossQuote
 
+QUEUE = os.path.join(FC.STATE_DIR, "fl_signal_queue.jsonl")             # 실전 신호 파일 (bot.py 가 읽음, bf_live.py 와 같은 파일)
 STATE_FILE = os.path.join(FC.STATE_DIR, "vw_state.json")
 TRADES_FILE = os.path.join(FC.STATE_DIR, "vw_trades.jsonl")
 SIGNALS_FILE = os.path.join(FC.STATE_DIR, "vw_signals.jsonl")
@@ -327,7 +332,10 @@ class VWLive:
         self.paper = VWPaper(cfg, self.log, dry=check)
         self.go = GoPaper(cfg, self.log, dry=check) if (cfg.get("go") or {}).get("enabled") else None
         self.go_done = False                                                # 오늘 10시 점검 끝났는지
-        self.kmin = min([self.P["sigma_k"]] + [VC.sigma_of(v, self.P) for v in self.paper.variants])
+        self.live = cfg["live"] if (cfg.get("live") or {}).get("enabled") else None   # 실전 A (12/11~)
+        self.queue = QUEUE
+        self.kmin = min([self.P["sigma_k"]] + [VC.sigma_of(v, self.P) for v in self.paper.variants]
+                        + ([VC.sigma_of(self.live, self.P)] if self.live else []))
         self.uni, self.cands = {}, {}
         self.seen, self.fired = {}, set()
         self.logf = None
@@ -386,6 +394,37 @@ class VWLive:
             self.log(f"감시 추가 {len(new)}종목: " + ", ".join(f"{s} +{self.cands[s]['gap']:.0f}%" for s in new[:15])
                      + (" …" if len(new) > 15 else "") + f" | 감시 {len(self.cands)}종목")
         return new
+
+    # ───────── 실전 신호 (12/11~) ─────────
+    def live_signal(self, sig, now, src):
+        """live 조건 (σ 배수·σ 하한, vw_core.filter_reason = 모의·백테스트와 같은 판단) 맞으면 실전 신호 파일에 strategy=VW 한 줄
+        -> bot.py 가 받아 토스 자동매수. 모의 계좌 규칙과 무관 (실전 계좌 규칙은 bot.py·monitor.py). 쓴 기록 (안 맞으면 None)"""
+        L = self.live
+        if not L:
+            return None
+        tk, px = sig["tk"], float(sig["px"])
+        f = features(sig, now, 0)
+        why = VC.filter_reason(L, self.P, f)
+        if why:
+            self.log(f"[실전] {tk} 신호 - 실전 조건 아님 ({why}), 주문 신호 안 냄")
+            return None
+        pc = (self.cands.get(tk) or {}).get("pc")
+        rec = dict(strategy=L.get("strategy", "VW"), tk=tk, px_src=src, name="", mode="VW", title=L.get("name", ""),
+                   t=iso(now.floor("min")), t_sig=iso(now), t_detect=iso(now), bar=f["bar"], key=sig.get("key"), px=round(px, 6),
+                   SL=round_near(px * (1 - L["sl_pct"] / 100)), TP=round_near(px * (1 + L["tp_pct"] / 100)),
+                   sl_pct=float(L["sl_pct"]), tp_pct=float(L["tp_pct"]), hold_min=float(L.get("hold_min") or 0),
+                   chg=round((px / pc - 1) * 100, 2) if pc else None, gap=round(float(sig.get("gap") or 0), 2),
+                   vwap=round(float(sig["vwap"]), 6), sigma_pct=round(float(sig["sigma_pct"]), 3),
+                   dist_sigma=round(float(sig["dist_sigma"]), 3), dollar_m=round(float(sig["dollar_m"]), 3),
+                   rvol=None, score=None, block=None)
+        self.log(f"🔴 [실전] {tk} A 신호 → 봇 ({src} ${px:.4g}, VWAP -{rec['dist_sigma']:.1f}σ · σ {rec['sigma_pct']:.1f}% · "
+                 f"익절 ${rec['TP']} / 손절 ${rec['SL']} / {rec['hold_min']:g}분)")
+        if self.check:
+            return rec
+        os.makedirs(os.path.dirname(self.queue), exist_ok=True)
+        with open(self.queue, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        return rec
 
     # ───────── 1분봉 마감 ─────────
     def papers(self):
@@ -485,15 +524,20 @@ class VWLive:
                 x.bar_check(now, bars_by)
         self.go_step(now, W)
         if buys and now < W["flat"]:
+            px = self.quote([tk for tk, _, _ in buys], W)
+            sigs = [(dict(s, tk=tk, key=key, px=px[tk][0], gap=self.cands[tk]["gap"]), px[tk][1]) for tk, s, key in buys if tk in px]
+            for tk in [tk for tk, _, _ in buys if tk not in px]:
+                self.log(f"{tk} 신호 - 현재가 없음, 안 삼")
+            for sig, src in sigs:                                       # 실전 먼저 (모의 알림·기록보다 빨리 봇에 전달)
+                try:
+                    self.live_signal(sig, now, src)
+                except Exception as e:
+                    self.log(f"[실전] {sig['tk']} 신호 기록 오류: {type(e).__name__}: {e}")
+                    traceback.print_exc()
             if self.paper.open:                                         # 이번 분에 끝난 것 먼저 정리 (빈자리·연패 판단이 백테스트와 같게)
                 self.paper.tick(now, W, self.quote, force=True)
-            px = self.quote([tk for tk, _, _ in buys], W)
-            for tk, s, key in buys:
-                if tk not in px:
-                    self.log(f"{tk} 신호 - 현재가 없음, 안 삼")
-                    continue
-                p, src = px[tk]
-                self.paper.on_signal(dict(s, tk=tk, key=key, px=p, gap=self.cands[tk]["gap"]), now, src)
+            for sig, src in sigs:
+                self.paper.on_signal(sig, now, src)
         dt = time.time() - t0
         if dt > 20:
             self.log(f"1분봉 처리 {dt:.0f}초 ({len(tks)}종목) - 느림")
@@ -537,6 +581,9 @@ class VWLive:
                  f"계좌 (전략마다 따로) 동시 {A['max_positions']} · "
                  f"종목당 {A['max_entries_per_ticker']}번 · -{A['day_stop_pct']:g}% · {A['loss_streak']}연패 {A['rest_min']}분 쉼 | "
                  + (f"현재가 토스 - {tq}" if self.toss.enabled else "현재가 야후 (토스 키 없음)"))
+        L = self.live
+        self.log(f"🔴 실전 A: {VC.sigma_of(L, P):g}σ · {self.paper.exit_text(L)} 신호를 {self.queue} 에 strategy={L.get('strategy', 'VW')} "
+                 f"(주문·실전 계좌 규칙은 bot.py·monitor.py)" if L else "실전 신호 없음 (vw_config live 꺼짐)")
         start = W["open"] + pd.Timedelta(minutes=1)
         while now_et() < start:
             time.sleep(min(30, max(1, (start - now_et()).total_seconds())))

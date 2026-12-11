@@ -169,6 +169,13 @@ class Core(unittest.TestCase):
         self.assertEqual((A["capital"], A["trade_usd"], A["max_positions"], A["max_entries_per_ticker"], A["day_stop_pct"],
                           A["loss_streak"], A["rest_min"]), (10000, 1000, 3, 3, 2.0, 3, 30))
 
+    def test_live_config(self):
+        """12/11 사용자: 실전 = A, 익절 +4. 서버 bot.env 도 ACCEPT_STRATEGY=VW · TP_PCT=4 · SL_PCT=6 · MAX_HOLD_MIN=60 (같아야 함)"""
+        L = CFG["live"]
+        self.assertEqual((L["enabled"], L["strategy"], L["name"], L["tp_pct"], L["sl_pct"], L["hold_min"], VC.sigma_of(L, P),
+                          L["filter"]), (True, "VW", "📉 A 바닥 반등", 4.0, 6.0, 60, 2.5, {"min_sigma_pct": 2.0}))
+        self.assertEqual(VL.QUEUE, os.path.join(FC.STATE_DIR, "fl_signal_queue.jsonl"))
+
 
 class Base(unittest.TestCase):
     def setUp(self):
@@ -417,10 +424,11 @@ class Live(Base):
         VL._pb = self._orig
         super().tearDown()
 
-    def live(self, pb, go=None):
+    def live(self, pb, go=None, cfg=CFG4):
         VL._pb = lambda: pb
-        L = VL.VWLive(CFG4)
+        L = VL.VWLive(cfg)
         L.toss, L.paper, L.go, L.log = NoToss(), self.R, go, (lambda m: None)    # go: B (없으면 끔 - 실제 state 파일 안 건드림)
+        L.queue = os.path.join(self.tmp, "q.jsonl")                              # 실전 신호 파일 대신 (실제 파일 안 건드림)
         self.R.tick_sec = 0
         if go:
             go.tick_sec = 0
@@ -537,6 +545,53 @@ class Live(Base):
         self.assertTrue({"tp", "sl", "time"} <= whys, whys)
         blocked = [d for r in self.lines("sg.jsonl") for d in r["decide"].values() if d != "매수"]
         self.assertTrue(any("보유 중" in d or "쉼" in d or "다 씀" in d for d in blocked), blocked)
+
+    def test_live_queue_matches_backtest_signals(self):
+        """실전 A (12/11~): 하루를 실시간처럼 -> 실전 신호 파일 = 백테스트 신호 (2.5σ · σ 2% 이상) 전부, 신호 봉 끝나고 6초.
+        모의 계좌 규칙 (동시 3·종목당 3번·연패 쉼) 과 무관 (실전 계좌 규칙은 bot.py·monitor.py)"""
+        full = {f"T{s}": walk_day(s, p0=2.0 + s % 5) for s in range(1, 9)}
+        pb = ReplayPB(full)
+        L = self.live(pb)
+        L.cands = {tk: dict(gap=20.0, pc=1.6) for tk in full}
+        self.replay(L, pb)
+        X = [dict(day=D0, tk=tk, D=VC.day_arrays(FC.regular_1m(df, W)), W=W, gap=20.0) for tk, df in full.items()]
+        bt = VB.pick({2.5: VB.signals(X, CFG, 2.5)}, CFG["live"], P)
+        q = self.lines("q.jsonl")
+        self.assertGreaterEqual(len(bt), 5)
+        self.assertEqual(sorted((s["tk"], VC.bar_et(s["t"])) for s in bt), sorted((r["tk"], r["bar"]) for r in q))
+        for r in q:
+            px = r["px"]
+            self.assertEqual((r["strategy"], r["tp_pct"], r["sl_pct"], r["hold_min"], r["block"]), ("VW", 4.0, 6.0, 60.0, None))
+            self.assertEqual((r["TP"], r["SL"], r["chg"]), (FC.round_near(px * 1.04), FC.round_near(px * 0.94), round((px / 1.6 - 1) * 100, 2)))
+            self.assertGreaterEqual(r["sigma_pct"], 2.0)
+            self.assertGreaterEqual(r["dist_sigma"], 2.5)
+            bar_end = FC.at(D0, r["bar"]) + FC.MIN
+            self.assertEqual(pd.Timestamp(r["t_detect"]) - bar_end, pd.Timedelta(seconds=6))
+        dec = [x for x in self.lines("sg.jsonl") if x["decide"].get("③") not in ("매수", None) and "σ" not in x["decide"]["③"]]
+        self.assertTrue(dec, "모의 ③ 이 계좌 규칙으로 안 산 신호가 있어야 (실전은 그래도 나감)")
+        self.assertTrue({(x["tk"], x["bar"]) for x in dec} <= {(r["tk"], r["bar"]) for r in q})
+
+    def test_live_signal_filter_check_and_off(self):
+        pb = ReplayPB({})
+        L = self.live(pb)
+        L.cands = {"AAA": dict(gap=25.0, pc=1.6)}
+        s = lambda sp, dist=2.6: dict(tk="AAA", px=2.0, t=t_of("10:29"), key="AAA|10:29", gap=25.0, vwap=2.14, sigma=2.0 * sp / 100,
+                                      sigma_pct=sp, lower=2.01, dist_sigma=dist, dollar_m=12.3, bar_open=1.98, bar_close=2.0)
+        now = t_of("10:30") + pd.Timedelta(seconds=6)
+        self.assertIsNone(L.live_signal(s(1.5), now, "토스"))                     # σ 2% 미만
+        self.assertIsNone(L.live_signal(s(2.5, dist=2.4), now, "토스"))           # 2.5σ 안 됨
+        self.assertEqual(self.lines("q.jsonl"), [])
+        r = L.live_signal(s(2.5), now, "토스")
+        self.assertEqual((r["strategy"], r["tk"], r["px"], r["TP"], r["SL"], r["tp_pct"], r["sl_pct"], r["hold_min"], r["chg"], r["bar"],
+                          r["t_detect"], r["block"]), ("VW", "AAA", 2.0, 2.08, 1.88, 4.0, 6.0, 60.0, 25.0, "10:29", FC.iso(now), None))
+        self.assertEqual(self.lines("q.jsonl"), [r])
+        L.check = True                                                             # --check: 신호 파일에 안 씀
+        self.assertIsNotNone(L.live_signal(s(3.0), now, "토스"))
+        self.assertEqual(len(self.lines("q.jsonl")), 1)
+        off = self.live(pb, cfg=dict(CFG4, live=dict(CFG["live"], enabled=False)))
+        self.assertIsNone(off.live)
+        self.assertIsNone(off.live_signal(s(3.0), now, "토스"))
+        self.assertEqual(len(self.lines("q.jsonl")), 1)
 
     def test_late_candidate_past_signals_not_bought(self):
         full = {"T3": walk_day(3)}

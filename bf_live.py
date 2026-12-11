@@ -11,6 +11,8 @@ bf_live.py - Bull Flag V2 실시간 신호 (서버 bf-live.service, 평일 뉴�
                 현재가 > 9EMA > VWAP, 진입가 entry_price_ranges (예 $1~3, $10~20), 신규 매수 시간 안, 깃대마다 1번
   -> state/fl_signal_queue.jsonl 에 strategy=BF 로 기록 -> 토스 자동매수 봇(bot.py)이 자동 승인
   -> monitor.py 가 즉시 시장가 매수, 손절·익절 조건주문, 60분 지나면·전량 청산 시각에 청산
+  ※ 2026-12-11~ 사용자: 실전은 📉 A 바닥 반등 (vw_live.py, strategy=VW). 서버 bot.env ACCEPT_STRATEGY=VW 라 BF 신호는
+    주문 안 됨 (bf_config live_orders false) - 이 프로그램은 거래량 기록·🔥 공격형 모의용으로 계속 돎
 [모의] paper_price_ranges (예 $10~20) 돌파는 strategy=BF_PAPER 로만 기록 (bot.py 가 받지 않음 = 주문 없음).
        장 끝나면 그날 모의 신호를 백테스트와 같은 방식(bf_core.sim_signal)으로 채점 -> state/bf_paper_results.jsonl,
        요약은 strategy=BF_PAPER_RESULT 로 신호 파일에 남겨 bot.py 가 텔레그램으로 보냄
@@ -590,8 +592,10 @@ class BFLive:
         avg = lambda xs: (f"{len(xs)}건 승률 {sum(x['net_pct'] > 0 for x in xs) / len(xs) * 100:.0f}% · "
                           f"평균 {sum(x['net_pct'] for x in xs) / len(xs):+.2f}%") if xs else "0건"
         nb = sum(x["block"] for x in rows)
-        lines = [f"📊 <b>돌파 거래량 기록</b> (기록만 · 매매는 그대로) · {d}",
-                 f"오늘 실전 신호 {len(rows)}건 중 돌파봉 거래량 {mr:g}배 미만 {nb}건 (= 거래량 필터였다면 안 샀을 신호)"]
+        live = self.c.get("live_orders", True)                      # 12/11~ false: 실전은 A (vw_live), BF 는 주문 없이 기록만
+        lines = [f"📊 <b>{'' if live else 'Bull Flag '}돌파 거래량 기록</b> ({'기록만 · 매매는 그대로' if live else '실전 주문 안 함 · 기록만'}) · {d}",
+                 f"오늘 {'실전' if live else 'Bull Flag'} 신호 {len(rows)}건 중 돌파봉 거래량 {mr:g}배 미만 {nb}건 "
+                 f"(= 거래량 필터였다면 안 샀을 신호)"]
         for x in rows:
             rr = "계산 불가(장 초반)" if x["ratio"] is None else f"{x['ratio']:.2f}배"
             if x["ratio_live"] is not None and x["ratio_final"] is not None and abs(x["ratio_final"] - x["ratio_live"]) > 0.2 * max(x["ratio_live"], 0.05):
