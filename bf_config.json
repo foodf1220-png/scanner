@@ -23,8 +23,8 @@
     "fee_pct / slippage_tiers / participation_pct": "수수료 매수·매도 각 0.25%, 슬리피지 가격대별, 1분 거래량 10% 까지만 체결",
     "train_frac": "백테스트 학습 구간 비율 (날짜순 앞 60%). 나머지는 검증 구간 - 검증 구간으로는 조건을 고르지 않음",
     "vol_shadow": "돌파봉 거래량 기록 (2026-12-10 사용자 지정 '2번 = 기록만', 매매는 안 바꿈): 실전 신호(BF)마다 돌파봉 거래량 / 직전 20개 1분봉 평균을 돌파봉 마감 약 5초 뒤 야후 1분봉으로 재서 로그·state/bf_vol_shadow.jsonl 에 기록 (실제로 거른다면 그 시점에 보이는 값). 장 끝나면 다 받은 1분봉으로 다시 재고 백테스트 방식으로 채점해 실전 텔레그램으로 요약 (기준 min_ratio 미만 = '필터였다면 안 샀을 신호'). 직전 봉이 min_prev(5)개 미만(장 초반)이면 계산 불가 = 통과로 봄. 근거: 실전 조건 29일 백테스트 36건 (10/27~12/07) - 0.32배 이하 13건 대부분 실패, 0.4배 미만 거르면 승률 61→74%, 70/30 계좌 +18.2→+25.8%, MDD -8.7→-2.0%, 앞·뒤 절반 모두 개선. 지표 35개 중 고른 결과라 실제 기록으로 확인한 뒤 거를지 결정",
-    "live_orders": "2026-12-11 사용자: 실전 매매를 Bull Flag → 📉 A 바닥 반등 (vw_live.py, strategy=VW) 으로, '실전은 A형으로만 · Bull Flag 는 모의로' -> false. false 면 bf_live 가 BF 신호를 실전 신호 파일(state/fl_signal_queue.jsonl)에 안 쓰고 state/bf_signals.jsonl 에만 씀 (bot.py 가 아예 못 봄), 거래량 기록·모의 결과 요약은 🧪 모의 텔레그램으로. 모의는 research (🚩 Bull Flag: 기본 +5/-5 = 12/10 까지 실전 설정 + 공격형 +15/-4). 다시 Bull Flag 실전으로 돌리려면 이걸 true + 서버 bot.env ACCEPT_STRATEGY=BF · TP_PCT=5 · SL_PCT=5 · MAX_HOLD_MIN=0",
-    "research": "🚩 Bull Flag 모의 (2026-12-11 사용자: 'Bull Flag 는 모의 매매로'. bf_research.py · bf_live 안에서 같이 돎, 실제 주문 없음 · 🧪 모의 텔레그램): Bull Flag 신호(돌파 순간 매수, 진입가 $1~3·$10~20)를 전부 같은 가격에 가상 매수하고 버전마다 다르게 청산 - 기본 +5/-5 (12/10 까지 실전 설정, 12/11 추가) / 공격형 +15/-4 (12/10 사용자 지정, 처음 이름 '🔥 실전매매 공격형'). price_ranges [] = 진입가 범위 밖 신호는 안 봄. 실전 봇과 달리 2종목 한도·예수금·하루 -4% 정지 없이 신호마다 1번 (같은 종목 가상 보유 중이면 안 삼). 05:30 남은 것은 그 가격으로 정리. brief = 짧은 알림 (매수 2~3줄, 청산은 결과·수익률 + 누적 익절·손절·승률·합계, 장 마감은 오늘·누적). 공격형 근거: 29일 계좌 백테스트 (돌파 순간 82건, 48/48/4): +5/-5 +40.7% (체결 0.3% 불리 +11.0%) / +15/-4 +57.6% (0.3% 불리 +65.8%, MDD -5.3%, 승률 36%). 기록 state/research_*.jsonl (공격형은 12/10 부터 이어서, 기본은 12/11 부터). 예전 Bull Flag 연구판 4버전 (12/01~12/03) 은 test_research.py OLD_RESEARCH"
+    "live_orders": "2026-12-11 사용자: 실전 매매를 Bull Flag → 📉 A 바닥 반등 (vw_live.py, strategy=VW) 으로, '실전은 A형으로만 · Bull Flag 는 모의로' -> false. false 면 bf_live 가 BF 신호를 실전 신호 파일(state/fl_signal_queue.jsonl)에 안 쓰고 state/bf_signals.jsonl 에만 씀 (bot.py 가 아예 못 봄), 거래량 기록·모의 결과 요약은 🧪 모의 텔레그램으로. 모의는 research (🚩 Bull Flag: 기본 +5/-5 = 12/10 까지 실전 설정, 공격형 +15/-4 는 12/11 뺌). 다시 Bull Flag 실전으로 돌리려면 이걸 true + 서버 bot.env ACCEPT_STRATEGY=BF · TP_PCT=5 · SL_PCT=5 · MAX_HOLD_MIN=0",
+    "research": "🚩 Bull Flag 모의 (2026-12-11 사용자: 'Bull Flag 는 모의 매매로'. bf_research.py · bf_live 안에서 같이 돎, 실제 주문 없음 · 🧪 모의 텔레그램): Bull Flag 신호(돌파 순간 매수, 진입가 $1~3·$10~20)를 전부 같은 가격에 가상 매수 - 기본 +5/-5 (12/10 까지 실전 설정, 12/11 추가). 공격형 +15/-4 (12/10 사용자 지정, 처음 이름 '🔥 실전매매 공격형') 은 2026-12-11 사용자 '모의 매매에서 빼줘' 로 뺌 - 12/10 기록 13건은 state/research_trades_20261210_공격형.jsonl 로 보관. price_ranges [] = 진입가 범위 밖 신호는 안 봄. 실전 봇과 달리 2종목 한도·예수금·하루 -4% 정지 없이 신호마다 1번 (같은 종목 가상 보유 중이면 안 삼). 05:30 남은 것은 그 가격으로 정리. brief = 짧은 알림 (매수 2~3줄, 청산은 결과·수익률 + 누적 익절·손절·승률·합계, 장 마감은 오늘·누적). 공격형 근거: 29일 계좌 백테스트 (돌파 순간 82건, 48/48/4): +5/-5 +40.7% (체결 0.3% 불리 +11.0%) / +15/-4 +57.6% (0.3% 불리 +65.8%, MDD -5.3%, 승률 36%). 기록 state/research_*.jsonl (기본은 12/11 부터). 예전 Bull Flag 연구판 4버전 (12/01~12/03) 은 test_research.py OLD_RESEARCH"
   },
   "trading_mode": "paper",
   "live_trading_enabled": false,
@@ -86,8 +86,7 @@
     "tick_sec": 4,
     "price_ranges": [],
     "variants": [
-      {"id": "기본", "name": "기본", "tp_pct": 5.0, "sl_pct": 5.0, "filter": {}},
-      {"id": "공격", "name": "공격형", "tp_pct": 15.0, "sl_pct": 4.0, "filter": {}}
+      {"id": "기본", "name": "기본", "tp_pct": 5.0, "sl_pct": 5.0, "filter": {}}
     ]
   }
 }
