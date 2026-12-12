@@ -9,9 +9,11 @@ import tempfile
 import unittest
 import urllib.request
 
+import numpy as np
 import pandas as pd
 
 import fl_core as FC
+import rt_backtest as RB
 import rt_core as RC
 import toss_quote as TQ
 import vw_core as VC
@@ -52,15 +54,16 @@ class FakeToss:
 
 class RealConfig(unittest.TestCase):
     def test_config(self):
-        """12/12 사용자: '급등 바꿀꺼야' -> ⚡ 실시간돌파매매 (익절 7 · 손절 -3 · 5분 안 5% 부근), B 🚀 급등은 끔"""
+        """12/12 사용자: '급등 바꿀꺼야' -> ⚡ 실시간돌파매매, B 🚀 급등은 끔. 12/12 저녁 '청산시간·익절가 분석해서 수정' ->
+        20거래일 분석으로 익절 +7 -> +3, 5분 안 +4.5% -> +2%, 최대 60분 (손절 -3 그대로)"""
         r = CFG["rt"]
         self.assertEqual((r["enabled"], r["title"], r["variants"]),
-                         (True, "⚡ 실시간돌파매매 +7", [{"id": "RT", "name": "+7", "tp_pct": 7.0, "sl_pct": 3.0, "hold_min": 0}]))
+                         (True, "⚡ 실시간돌파매매 +3", [{"id": "RT", "name": "+3", "tp_pct": 3.0, "sl_pct": 3.0, "hold_min": 60}]))
         self.assertEqual((R0["scan_sec"], R0["chg_min_pct"], R0["min_price"], R0["min_dollar_vol"], R0["max_watch"]),
                          (15, 10.0, 1.0, 1e6, 40))
         self.assertEqual((R0["base_bars"], R0["max_chase_pct"], R0["poll_sec"], R0["entry_delay_sec"], R0["max_quote_age_sec"]),
                          (2, 1.0, 2, 8, 30))
-        self.assertEqual((R0["early_min"], R0["early_need_pct"]), (5, 4.5))
+        self.assertEqual((R0["early_min"], R0["early_need_pct"]), (5, 2.0))
         self.assertIs(CFG["go"]["enabled"], False)
 
 
@@ -97,10 +100,17 @@ class Core(unittest.TestCase):
 
     def test_early_exit(self):
         p = dict(E=2.0, t_in=FC.iso(t_of("10:00")))
-        self.assertFalse(RC.early_exit(dict(p, peak=2.05), t_of("10:04", 59), R0))  # 5분 전
-        self.assertTrue(RC.early_exit(dict(p, peak=2.05), t_of("10:05"), R0))       # 5분 · +2.5% 뿐
-        self.assertFalse(RC.early_exit(dict(p, peak=2.09), t_of("10:05"), R0))      # +4.5% 닿음 (5% 부근)
+        self.assertFalse(RC.early_exit(dict(p, peak=2.03), t_of("10:04", 59), R0))  # 5분 전
+        self.assertTrue(RC.early_exit(dict(p, peak=2.03), t_of("10:05"), R0))       # 5분 · +1.5% 뿐
+        self.assertFalse(RC.early_exit(dict(p, peak=2.04), t_of("10:05"), R0))      # +2% 닿음
         self.assertTrue(RC.early_exit(p, t_of("10:05"), R0))                        # 최고가 기록 없음 = 체결가
+        self.assertFalse(RC.early_exit(p, t_of("15:00"), dict(R0, early_min=0)))    # 0 = 규칙 없음
+
+    def test_hold_exit(self):
+        p = dict(E=2.0, t_in=FC.iso(t_of("10:00")))
+        self.assertFalse(RC.hold_exit(p, t_of("10:59", 59), 60))
+        self.assertTrue(RC.hold_exit(p, t_of("11:00"), 60))
+        self.assertFalse(RC.hold_exit(p, t_of("15:00"), 0))                         # 0 = 시간 제한 없음
 
 
 class TossPrices(unittest.TestCase):
@@ -171,8 +181,27 @@ class TossPrices(unittest.TestCase):
         self.assertEqual(t.pause_until, 0.0)
 
 
+class Backtest(unittest.TestCase):
+    """rt_backtest.exit_sim: 진입한 분 봉 안 봄 · 초반 청산 · 최대 보유 · 같은 봉에 둘 다면 손절 먼저"""
+
+    @staticmethod
+    def B(rows, start="10:00"):
+        o, h, l, c = (np.array(x, dtype=float) for x in zip(*rows))
+        return dict(o=o, h=h, l=l, c=c, t=pd.date_range(t_of(start), periods=len(rows), freq="1min"))
+
+    def test_exit_sim(self):
+        flat = [(2.0, 2.01, 1.99, 2.0)]
+        B = self.B([(2.0, 2.0, 1.5, 2.0), (2.0, 2.07, 1.99, 2.05)] + flat * 5)       # 진입 봉 저가 1.5 무시, 다음 봉 +3.5%
+        self.assertEqual(RB.exit_sim(B, 0, 2.0, 3, 3, 5, 2, 60, W), (2.06, "tp", t_of("10:02")))
+        B = self.B([(2.0, 2.0, 2.0, 2.0)] + [(2.0, 2.03, 1.99, 2.0)] * 4 + [(2.01, 2.02, 2.0, 2.0)] * 3)
+        self.assertEqual(RB.exit_sim(B, 0, 2.0, 3, 3, 5, 2, 60, W)[:3], (2.01, "time", t_of("10:05")))   # 5분 · +1.5% 뿐
+        self.assertEqual(RB.exit_sim(B, 0, 2.0, 3, 3, 0, 2, 6, W)[:3], (2.01, "hold", t_of("10:06")))    # 초반 규칙 없음 · 6분
+        B = self.B([(2.0, 2.0, 2.0, 2.0), (2.0, 2.1, 1.9, 2.0)] + flat)
+        self.assertEqual(RB.exit_sim(B, 0, 2.0, 3, 3, 5, 2, 60, W)[:2], (1.94, "sl"))                    # 둘 다 닿으면 손절
+
+
 class Flow(unittest.TestCase):
-    """VWLive ⚡: 돌파 준비 -> 2초 현재가로 돌파 -> 8초 딜레이 뒤 체결 -> 익절·손절·5분 규칙"""
+    """VWLive ⚡: 돌파 준비 -> 2초 현재가로 돌파 -> 8초 딜레이 뒤 체결 -> 익절·손절·5분 규칙·최대 60분"""
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -200,7 +229,10 @@ class Flow(unittest.TestCase):
 
     def rows(self):
         p = os.path.join(self.tmp, "tr.jsonl")
-        return [json.loads(x) for x in open(p, encoding="utf-8")] if os.path.exists(p) else []
+        if not os.path.exists(p):
+            return []
+        with open(p, encoding="utf-8") as f:
+            return [json.loads(x) for x in f]
 
     def buy(self):
         self.hot("10:01", 10, 1.98)                                                # 아직 아래
@@ -224,13 +256,13 @@ class Flow(unittest.TestCase):
         (p,) = self.rt.open
         E = 2.04 * 1.002                                                             # 슬리피지 0.2% ($1~5)
         self.assertAlmostEqual(p["E"], E)
-        self.assertEqual((p["TP"], p["SL"], p["t_in"]), (FC.round_near(E * 1.07), FC.round_near(E * 0.97), FC.iso(t_of("10:01", 20))))
+        self.assertEqual((p["TP"], p["SL"], p["t_in"]), (FC.round_near(E * 1.03), FC.round_near(E * 0.97), FC.iso(t_of("10:01", 20))))
         f = p["feat"]
         self.assertEqual((f["level"], f["sig_px"], f["delay_s"], f["age_s"], f["fill_age_s"], f["t_hod"]), (2.0, 2.01, 8.0, 1.0, 1.0, "09:58"))
         self.assertAlmostEqual(f["fill_pct"], round((E / 2.01 - 1) * 100, 3))
         m = FC.money
-        self.assertEqual(self.sent[-1], f"🧪 ⚡ 실시간돌파매매 +7 · ABC 매수 {m(E)}\n"
-                                        f"익절 {m(p['TP'])} (+7%) · 손절 {m(p['SL'])} (-3%) · 5분 안에 +4.5% 못 가면 청산\n"
+        self.assertEqual(self.sent[-1], f"🧪 ⚡ 실시간돌파매매 +3 · ABC 매수 {m(E)}\n"
+                                        f"익절 {m(p['TP'])} (+3%) · 손절 {m(p['SL'])} (-3%) · 5분 안에 +2% 못 가면 청산 · 최대 60분\n"
                                         f"돌파 $2.00 · 신호 $2.01 → 8초 뒤 체결 {m(E)} (+1.7%)")
 
     def test_chase_limit_and_once_per_level(self):
@@ -258,13 +290,13 @@ class Flow(unittest.TestCase):
 
     def test_take_profit(self):
         p = self.buy()
-        self.hot("10:02", 0, 2.20)                                                  # +7.6%
+        self.hot("10:02", 0, 2.11)                                                  # +3.2%
         self.assertEqual(self.rt.open, [])
         r = self.rows()[0]
         self.assertEqual(r["why"], "tp")
-        self.assertEqual(self.sent[-1], f"🧪 ⚡ 실시간돌파매매 +7 · ABC 익절 🟢 {r['ret']:+.1f}%\n"
+        self.assertEqual(self.sent[-1], f"🧪 ⚡ 실시간돌파매매 +3 · ABC 익절 🟢 {r['ret']:+.1f}%\n"
                                         f"누적 익절 1 · 손절 0 · 승률 100% · 합계 {r['ret']:+.1f}%")
-        self.assertGreater(r["ret"], 6)
+        self.assertGreater(r["ret"], 2)
         self.assertEqual(r["feat"]["delay_s"], 8.0)                                 # 딜레이 기록이 거래에 남음
         self.assertAlmostEqual(r["E"], round(p["E"], 6))
 
@@ -275,7 +307,7 @@ class Flow(unittest.TestCase):
 
     def test_five_minute_rule(self):
         self.buy()
-        self.hot("10:03", 0, 2.08)                                                  # +1.7% 까지만
+        self.hot("10:03", 0, 2.08)                                                  # +1.8% 까지만 (+2% 못 감)
         self.hot("10:06", 18, 2.07)                                                 # 4분 58초
         self.assertEqual(len(self.rt.open), 1)
         self.hot("10:06", 20, 2.07)                                                 # 5분 -> 시간 청산
@@ -285,10 +317,19 @@ class Flow(unittest.TestCase):
 
     def test_five_minute_rule_passed_keeps_holding(self):
         p = self.buy()
-        self.hot("10:03", 0, round(p["E"] * 1.046, 4))                              # +4.6% 닿음 (5% 부근)
-        self.hot("10:06", 30, 2.10)
-        self.hot("10:20", 0, 2.10)
-        self.assertEqual(len(self.rt.open), 1)                                      # 5분 지나도 익절·손절까지 보유
+        self.hot("10:03", 0, round(p["E"] * 1.025, 4))                              # +2.5% 닿음
+        self.hot("10:06", 30, 2.06)
+        self.hot("10:20", 0, 2.06)
+        self.assertEqual(len(self.rt.open), 1)                                      # 5분 지나도 보유
+
+    def test_max_hold_60(self):
+        p = self.buy()
+        self.hot("10:03", 0, round(p["E"] * 1.025, 4))
+        self.hot("11:01", 18, 2.06)                                                 # 59분 58초
+        self.assertEqual(len(self.rt.open), 1)
+        self.hot("11:01", 20, 2.06)                                                 # 60분 -> 시간 청산
+        r = self.rows()[0]
+        self.assertEqual((r["why"], r["X"]), ("time", round(2.06 * (1 - 0.002), 6)))
 
     def test_bar_check_skips_entry_minute(self):
         p = self.buy()
@@ -302,24 +343,24 @@ class Flow(unittest.TestCase):
 
     def test_bar_highs_count_for_peak(self):
         p = self.buy()
-        b = pd.DataFrame([(2.05, round(p["E"] * 1.05, 4), 2.04, 2.06, 1e4)], index=[t_of("10:02")],
+        b = pd.DataFrame([(2.05, round(p["E"] * 1.025, 4), 2.04, 2.06, 1e4)], index=[t_of("10:02")],
                          columns=["Open", "High", "Low", "Close", "Volume"])
-        self.rt.bar_check(t_of("10:03", 6), {"ABC": b})                             # 2초 사이 +5% 찍은 봉
+        self.rt.bar_check(t_of("10:03", 6), {"ABC": b})                             # 2초 사이 +2.5% 찍은 봉
         self.hot("10:06", 20, 2.08)
         self.assertEqual(len(self.rt.open), 1)
 
     def test_day_end_note_has_delay(self):
         self.buy()
-        self.hot("10:02", 0, 2.20)
+        self.hot("10:02", 0, 2.11)
         self.rt.day_end(W["flat"], W, lambda tks, W: {})
         f = self.rows()[0]["feat"]
         self.assertEqual(self.sent[-1].split("\n")[:3],
-                         ["🧪 ⚡ 실시간돌파매매 +7 · 11/30 결과", "돌파 1건 (1종목) · 매수 1건",
+                         ["🧪 ⚡ 실시간돌파매매 +3 · 11/30 결과", "돌파 1건 (1종목) · 매수 1건",
                           f"체결 딜레이 평균 8초 · 신호가 대비 {f['fill_pct']:+.2f}% (슬리피지 포함)"])
 
     def test_day_end_no_breakout(self):
         self.rt.day_end(W["flat"], W, lambda tks, W: {})
-        self.assertEqual(self.sent[-1], "🧪 ⚡ 실시간돌파매매 +7 · 11/30 결과\n오늘 돌파 없음\n오늘 매매 없음\n누적 매매 없음")
+        self.assertEqual(self.sent[-1], "🧪 ⚡ 실시간돌파매매 +3 · 11/30 결과\n오늘 돌파 없음\n오늘 매매 없음\n누적 매매 없음")
 
     def test_one_toss_call_per_loop(self):
         self.L.rt_watch["XYZ"] = dict(pc=1.0, chg=30.0, px=1.3, dollar_m=2.0)

@@ -12,8 +12,10 @@ rt_core.py - ⚡ 실시간돌파매매 판단 (모의, vw_live.py 의 RTPaper �
        추격 안 함. 그 순간도 전일 대비 +chg_min_pct 이상이어야. 기준가마다 한 번
 [체결 딜레이] 실전 봇은 신호 -> 주문까지 보통 6~9초 (12/10 실전 기록 분석) -> 돌파 감지 entry_delay_sec (8초) 뒤의 토스 현재가로
        가상 체결 (+ 가격대별 슬리피지). 거래마다 신호가·체결가·딜레이 초·딜레이 %·토스 시세 시각 지연을 기록
-[청산] 익절 +7% / 손절 -3% (체결가 기준), 진입 early_min (5분) 지나도록 최고가가 +early_need_pct (4.5% = '5% 부근') 에
-       못 갔으면 그때 가격으로 청산 (시간 청산). 뉴욕 15:58 정리
+[청산] 익절 / 손절 (체결가 기준, vw_config rt.variants), 진입 early_min 분 지나도록 최고가가 +early_need_pct 에 못 갔으면
+       그때 가격으로 청산, 진입 hold_min 분 지나면 청산 (둘 다 '시간 청산', 0 = 없음). 뉴욕 15:58 정리
+       처음 (12/12 낮) 익절 +7 · 5분 안 +4.5% -> 12/12 저녁 20거래일 분석 뒤 익절 +3 · 5분 안 +2% · 최대 60분
+       (청산 규칙 352개 전부 거래당 -0.9% 안팎 · 비용 전 0 = 돌파 진입에 우위 없음, 덜 나쁜 것으로 바꾼 것 - vw_config _설명 rt)
 """
 import numpy as np
 import pandas as pd
@@ -81,7 +83,17 @@ def breakout(px, level, R):
     return "buy" if px <= level * (1 + R["max_chase_pct"] / 100) else "chase"
 
 
+def held_min(p, now):
+    return (pd.Timestamp(now) - pd.Timestamp(p["t_in"])).total_seconds() / 60
+
+
 def early_exit(p, now, R):
-    """진입 early_min 분 지났는데 최고가가 체결가 +early_need_pct 에 못 감 -> True"""
-    held = (pd.Timestamp(now) - pd.Timestamp(p["t_in"])).total_seconds() / 60
-    return held >= R["early_min"] and p.get("peak", p["E"]) < p["E"] * (1 + R["early_need_pct"] / 100)
+    """진입 early_min 분 지났는데 최고가가 체결가 +early_need_pct 에 못 감 -> True (early_min 0 = 이 규칙 없음)"""
+    if not R.get("early_min"):
+        return False
+    return held_min(p, now) >= R["early_min"] and p.get("peak", p["E"]) < p["E"] * (1 + R["early_need_pct"] / 100)
+
+
+def hold_exit(p, now, hold):
+    """진입 hold 분 지남 -> True (hold 0 = 시간 제한 없음)"""
+    return bool(hold) and held_min(p, now) >= hold

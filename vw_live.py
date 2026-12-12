@@ -310,8 +310,18 @@ class RTPaper(VWPaper):
         super().start_day(d)
         self.chased = 0
 
+    def rule_tail(self, v, short=False):
+        """익절·손절 밖의 청산 규칙 글: '5분 안에 +4.5% 못 가면 청산' · '최대 30분' (없으면 빈 목록)"""
+        R, out = self.R, []
+        if R.get("early_min"):
+            out.append(f"{R['early_min']:g}분 안 +{R['early_need_pct']:g}%" if short
+                       else f"{R['early_min']:g}분 안에 +{R['early_need_pct']:g}% 못 가면 청산")
+        if v.get("hold_min"):
+            out.append(f"최대 {v['hold_min']:g}분")
+        return out
+
     def exit_text(self, v):
-        return f"+{v['tp_pct']:g}/-{v['sl_pct']:g} · {self.R['early_min']:g}분 안 +{self.R['early_need_pct']:g}%"
+        return " · ".join([f"+{v['tp_pct']:g}/-{v['sl_pct']:g}"] + self.rule_tail(v, short=True))
 
     def reject(self, v, f):
         return None
@@ -337,17 +347,17 @@ class RTPaper(VWPaper):
 
     def buy_text(self, tk, E, ps):
         """🧪 제목 · 종목 매수 $체결가 / 익절 · 손절 · 5분 규칙 / 돌파 기준가 · 신호가 → 딜레이 뒤 체결가 (%)"""
-        p, R = ps[0], self.R
+        p = ps[0]
         v = next(x for x in self.variants if x["id"] == p["v"])
         f = p["feat"]
         return "\n".join([f"🧪 {self.title} · {tk} 매수 {money(E)}",
-                          f"익절 {money(p['TP'])} (+{v['tp_pct']:g}%) · 손절 {money(p['SL'])} (-{v['sl_pct']:g}%) · "
-                          f"{R['early_min']:g}분 안에 +{R['early_need_pct']:g}% 못 가면 청산",
+                          " · ".join([f"익절 {money(p['TP'])} (+{v['tp_pct']:g}%)", f"손절 {money(p['SL'])} (-{v['sl_pct']:g}%)"]
+                                     + self.rule_tail(v)),
                           f"돌파 {money(f['level'])} · 신호 {money(f['sig_px'])} → {f['delay_s']:.0f}초 뒤 체결 {money(E)} "
                           f"({f['fill_pct']:+.1f}%)"])
 
     def _exit_check(self, p, px, now, flat):
-        """정리 시각 -> 손절 (이미 더 아래면 그 가격) -> 익절 -> 5분 규칙. 최고가 (peak) 는 진입 뒤 현재가로 갱신"""
+        """정리 시각 -> 손절 (이미 더 아래면 그 가격) -> 익절 -> 5분 규칙 -> 최대 보유. 최고가 (peak) 는 진입 뒤 현재가로 갱신"""
         if flat:
             return px, "flat"
         p["peak"] = max(p.get("peak", p["E"]), px)
@@ -355,7 +365,8 @@ class RTPaper(VWPaper):
             return min(px, p["SL"]), "sl"
         if px >= p["TP"]:
             return p["TP"], "tp"
-        if RC.early_exit(p, now, self.R):
+        v = next((x for x in self.variants if x["id"] == p["v"]), {})
+        if RC.early_exit(p, now, self.R) or RC.hold_exit(p, now, float(v.get("hold_min") or 0)):
             return px, "time"
         return None
 
