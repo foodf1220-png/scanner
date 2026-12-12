@@ -21,6 +21,7 @@ import vw_live as VL
 
 CFG = VC.load_config()
 R0 = RC.rt_cfg(CFG)
+CFGP = dict(CFG, rt=dict(CFG["rt"], signal_only=False, title="⚡ 실시간돌파매매 +3"))     # 모의 매매 방식 (신호만 끄면) 시험용
 D0 = "2026-11-30"
 W = FC.day_windows(pd.Timestamp(D0).date(), CFG)
 
@@ -58,7 +59,8 @@ class RealConfig(unittest.TestCase):
         20거래일 분석으로 익절 +7 -> +3, 5분 안 +4.5% -> +2%, 최대 60분 (손절 -3 그대로)"""
         r = CFG["rt"]
         self.assertEqual((r["enabled"], r["title"], r["variants"]),
-                         (True, "⚡ 실시간돌파매매 +3", [{"id": "RT", "name": "+3", "tp_pct": 3.0, "sl_pct": 3.0, "hold_min": 60}]))
+                         (True, "⚡ 실시간돌파매매", [{"id": "RT", "name": "+3", "tp_pct": 3.0, "sl_pct": 3.0, "hold_min": 60}]))
+        self.assertEqual((R0["signal_only"], R0["max_signals_per_ticker"]), (True, 1))      # 12/12 밤 '모의매매는 하지말고 신호만'
         self.assertEqual((R0["scan_sec"], R0["chg_min_pct"], R0["min_price"], R0["min_dollar_vol"], R0["max_watch"]),
                          (15, 10.0, 1.0, 1e6, 40))
         self.assertEqual((R0["base_bars"], R0["max_chase_pct"], R0["poll_sec"], R0["entry_delay_sec"], R0["max_quote_age_sec"]),
@@ -201,14 +203,15 @@ class Backtest(unittest.TestCase):
 
 
 class Flow(unittest.TestCase):
-    """VWLive ⚡: 돌파 준비 -> 2초 현재가로 돌파 -> 8초 딜레이 뒤 체결 -> 익절·손절·5분 규칙·최대 60분"""
+    """VWLive ⚡ 모의 매매 방식 (signal_only 끔): 돌파 준비 -> 2초 현재가로 돌파 -> 8초 딜레이 뒤 체결 -> 익절·손절·5분 규칙·최대 60분"""
+    CFG = CFGP
 
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.sent, self.logs = [], []
-        self.L = VL.VWLive(CFG, check=True)                                        # check: 기본 A·실전 기록 안 씀
+        self.L = VL.VWLive(self.CFG, check=True)                                   # check: 기본 A·실전 기록 안 씀
         self.L.log = self.logs.append
-        self.rt = VL.RTPaper(CFG, log=self.logs.append, state_file=os.path.join(self.tmp, "st.json"),
+        self.rt = VL.RTPaper(self.CFG, log=self.logs.append, state_file=os.path.join(self.tmp, "st.json"),
                              trades_file=os.path.join(self.tmp, "tr.jsonl"), signals_file=os.path.join(self.tmp, "sg.jsonl"),
                              sender=self.sent.append)
         self.rt.start_day(D0)
@@ -387,6 +390,73 @@ class Flow(unittest.TestCase):
     def test_restart_keeps_fired_levels(self):
         self.buy()
         self.assertEqual(self.rt.fired(), {"ABC|09:58"})
+
+
+class Signals(Flow):
+    """신호만 (실제 설정, 12/12 밤~): 돌파 순간 알림 + 기록, 가상 매수·딜레이 체결·청산 없음, 종목당 하루 1번"""
+    CFG = CFG
+
+    def test_breakout_sends_signal_only(self):
+        self.hot("10:01", 10, 1.98)
+        self.assertEqual(self.sent, [])
+        self.hot("10:01", 12, 2.01)
+        self.assertEqual(self.sent, ["🧪 ⚡ 실시간돌파매매 · ABC 돌파 $2.01\n당일 고가 $2.00 (뉴욕 09:58) 넘음 · 전일 대비 +26% · 거래대금 $5.0M"])
+        self.assertEqual((self.rt.open, self.L.rt_pend, self.rows()), ([], [], []))     # 가상 매수·체결 대기·거래 기록 없음
+        self.hot("10:01", 20, 2.10)
+        self.hot("10:30", 0, 1.80)
+        self.assertEqual(len(self.sent), 1)                                          # 청산 알림도 없음
+        with open(os.path.join(self.tmp, "sg.jsonl"), encoding="utf-8") as f:
+            (row,) = [json.loads(x) for x in f]
+        self.assertEqual((row["tk"], row["px"], row["level"], row["t_hod"], row["nth"], row["age_s"]), ("ABC", 2.01, 2.0, "09:58", 1, 1.0))
+        self.assertEqual(self.rt.fired(), {"ABC|09:58"})
+
+    def test_one_per_ticker_per_day(self):
+        self.hot("10:01", 12, 2.01)
+        self.L.rt_arm_update({"ABC": bars([1.8, 1.9, 2.0, 1.95, 1.96, 2.1, 2.05, 2.06], start="09:56")})   # 새 고가 2.10
+        self.assertEqual(self.L.rt_arm["ABC"]["level"], 2.1)
+        self.hot("10:05", 0, 2.11)
+        self.assertEqual(len(self.sent), 1)                                          # 같은 종목 두 번째 돌파는 알림 안 함
+        self.assertTrue(any("1번 다 보내서" in x for x in self.logs))
+
+    def test_restart_keeps_count(self):
+        self.hot("10:01", 12, 2.01)
+        rt2 = VL.RTPaper(self.CFG, log=self.logs.append, state_file=os.path.join(self.tmp, "st.json"),
+                         trades_file=os.path.join(self.tmp, "tr.jsonl"), signals_file=os.path.join(self.tmp, "sg.jsonl"),
+                         sender=self.sent.append)
+        rt2.start_day(D0)
+        self.assertEqual((rt2.fired(), rt2.nth), ({"ABC|09:58"}, {"ABC": 1}))
+        self.assertFalse(rt2.alert(dict(tk="ABC", key="ABC|10:03", level=2.1, t_hod=t_of("10:03"), sig_px=2.11), t_of("10:06")))
+
+    def test_chase_no_alert(self):
+        self.hot("10:01", 10, 2.03)
+        self.assertEqual((self.sent, self.rt.chased), ([], 1))
+        self.assertTrue(any("알림 안 함" in x for x in self.logs))
+
+    def test_day_end_lists_signals(self):
+        self.L.rt_watch["XYZ"] = dict(pc=1.0, chg=30.0, px=1.3, dollar_m=2.0)
+        self.L.rt_arm_update({"ABC": bars([1.8, 1.9, 2.0, 1.95, 1.96], start="09:56"),
+                              "XYZ": bars([1.2, 1.3, 1.25, 1.26], start="09:57")})
+        self.toss.px["XYZ"] = 1.29
+        self.hot("10:01", 12, 2.01)
+        self.toss.px["XYZ"] = 1.305
+        self.hot("10:02", 0, None)
+        self.rt.day_end(W["flat"], W, lambda tks, W: {})
+        self.assertEqual(self.sent[-1], "🧪 ⚡ 실시간돌파매매 · 11/30 신호 정리\n돌파 신호 2건 (2종목)\n"
+                                        "10:01 (00:01) ABC $2.01 +26%\n10:02 (00:02) XYZ $1.30 +30%")
+        self.assertEqual(self.rows(), [])
+
+    def test_needs_plus10_and_fresh_quote_and_buy_window(self):
+        super().test_needs_plus10_and_fresh_quote_and_buy_window()
+        self.assertEqual(self.sent, [])                                              # +10% 미만 · 오래된 시세 · 시간 밖 = 알림 없음
+
+    def test_day_end_no_signal(self):
+        self.rt.day_end(W["flat"], W, lambda tks, W: {})
+        self.assertEqual(self.sent[-1], "🧪 ⚡ 실시간돌파매매 · 11/30 신호 정리\n오늘 돌파 신호 없음")
+
+    # 모의 매매 시험은 신호만에서는 해당 없음
+    test_breakout_fills_after_delay_with_message = test_take_profit = test_stop_loss = test_five_minute_rule = None
+    test_five_minute_rule_passed_keeps_holding = test_max_hold_60 = test_bar_check_skips_entry_minute = None
+    test_bar_highs_count_for_peak = test_day_end_note_has_delay = test_day_end_no_breakout = test_restart_keeps_fired_levels = None
 
 
 if __name__ == "__main__":

@@ -295,7 +295,8 @@ class GoPaper(VWPaper):
 
 class RTPaper(VWPaper):
     """⚡ 실시간돌파매매 (12/12~): 돌파·딜레이 체결은 VWLive.rt_hot, 청산 = 익절·손절 + 5분 규칙 (rt_core.early_exit).
-    계좌 규칙·누적·알림 모양은 A 와 같은 코드, 기록은 따로 (state/rt_*)"""
+    계좌 규칙·누적·알림 모양은 A 와 같은 코드, 기록은 따로 (state/rt_*).
+    signal_only (12/12 밤 사용자 '모의매매는 하지말고 신호만'): 돌파 때 🧪 알림 + 기록만 (alert), 가상 매수·청산·누적 없음"""
 
     def __init__(self, cfg, log=print, dry=False, state_file=RT_STATE_FILE, trades_file=RT_TRADES_FILE,
                  signals_file=RT_SIGNALS_FILE, sender=None):
@@ -303,12 +304,66 @@ class RTPaper(VWPaper):
         sub = dict(cfg, title=r.get("title") or RC.RT_DEFAULTS["title"], research=dict(cfg["research"], variants=r["variants"]))
         super().__init__(sub, log, dry, state_file, trades_file, signals_file, sender)
         self.R = RC.rt_cfg(cfg)
+        self.signal_only = bool(self.R.get("signal_only"))
         self.tick_sec = float(self.R["poll_sec"])
         self.chased = 0                                                   # 오늘 '너무 뛰어서 추격 안 함' 수 (하루 요약용)
 
     def start_day(self, d):
         super().start_day(d)
         self.chased = 0
+
+    def describe(self):
+        if self.signal_only:
+            return f"신호만 (모의 매매 없음 · 종목당 하루 {self.R['max_signals_per_ticker']:g}번)"
+        return super().describe()
+
+    # ───────── 신호만 ─────────
+    def alert(self, sig, now):
+        """돌파 신호 알림 + 기록 (state/rt_signals.jsonl). 종목당 하루 max_signals_per_ticker 번까지. 보냈으면 True"""
+        tk, R = sig["tk"], self.R
+        if self.nth.get(tk, 0) >= R["max_signals_per_ticker"]:
+            self.log(f"[{self.title}] {tk} 돌파 {money(sig['sig_px'])} - 오늘 이 종목 신호 {R['max_signals_per_ticker']:g}번 다 보내서 알림 안 함")
+            return False
+        n = self.nth.get(tk, 0) + 1
+        self.nth[tk] = n
+        px = float(sig["sig_px"])
+        t_hod = pd.Timestamp(sig["t_hod"]).tz_convert(FC.ET_S)
+        f = dict(px=px, level=round(float(sig["level"]), 6), t_hod=f"{t_hod:%H:%M}", nth=n,
+                 et=f"{pd.Timestamp(now).tz_convert(FC.ET_S):%H:%M:%S}")
+        for k in ("age_s", "chg", "dollar_m"):
+            if sig.get(k) is not None:
+                f[k] = round(float(sig[k]), 3)
+        self.signals.append(dict(tk=tk, t=iso(now), px=px, key=sig.get("key"), bought=False, chg=f.get("chg")))
+        self.append(self.signals_file, RT_SIGNALS_FILE, dict(day=self.day, tk=tk, t=iso(now), **f))
+        self.save()
+        self.log(f"⚡ [{self.title}] {tk} 돌파 신호 {money(f['level'])} → {money(px)} (토스 시세 {f.get('age_s', '?')}초 전) · 오늘 {n}번째")
+        self.send(f"🧪 {self.title} · {tk} 돌파 {money(px)}\n"
+                  f"당일 고가 {money(f['level'])} (뉴욕 {f['t_hod']}) 넘음"
+                  + (f" · 전일 대비 +{f['chg']:.0f}%" if f.get("chg") is not None else "")
+                  + (f" · 거래대금 ${f['dollar_m']:.1f}M" if f.get("dollar_m") is not None else "")
+                  + (f" · 오늘 {n}번째" if n > 1 else ""))
+        return True
+
+    def signal_summary(self):
+        """장 마감 한 번: 오늘 신호 목록 (뉴욕 / 한국 시각)"""
+        head = f"🧪 {self.title} · {pd.Timestamp(self.day):%m/%d} 신호 정리"
+        if not self.signals:
+            return head + "\n오늘 돌파 신호 없음" + (f" (너무 뛰어 알림 안 함 {self.chased}건)" if self.chased else "")
+        tks = {s["tk"] for s in self.signals}
+        lines = [head, f"돌파 신호 {len(self.signals)}건 ({len(tks)}종목)" + (f" · 너무 뛰어 알림 안 함 {self.chased}건" if self.chased else "")]
+        for s in self.signals[:40]:
+            t = pd.Timestamp(s["t"])
+            lines.append(f"{t.tz_convert(FC.ET_S):%H:%M} ({t.tz_convert(FC.KST_S):%H:%M}) {s['tk']} {money(s['px'])}"
+                         + (f" +{s['chg']:.0f}%" if s.get("chg") is not None else ""))
+        if len(self.signals) > 40:
+            lines.append(f"… 외 {len(self.signals) - 40}건")
+        return "\n".join(lines)
+
+    def day_end(self, now, W, quote):
+        if not self.signal_only:
+            return super().day_end(now, W, quote)
+        self.save()
+        self.send(self.signal_summary())
 
     def rule_tail(self, v, short=False):
         """익절·손절 밖의 청산 규칙 글: '5분 안에 +4.5% 못 가면 청산' · '최대 30분' (없으면 빈 목록)"""
@@ -608,7 +663,11 @@ class VWLive:
             if hit == "chase":
                 rt.chased += 1
                 self.log(f"[{rt.title}] {tk} 기준가 {money(a['level'])} → {money(px)} ({(px / a['level'] - 1) * 100:+.1f}%) - "
-                         f"+{R['max_chase_pct']:g}% 넘게 뛰어 추격 안 함")
+                         f"+{R['max_chase_pct']:g}% 넘게 뛰어 " + ("알림 안 함" if rt.signal_only else "추격 안 함"))
+                continue
+            if rt.signal_only:                                              # 신호만: 알림 + 기록, 가상 체결 없음
+                rt.alert(dict(tk=tk, key=a["key"], level=a["level"], t_hod=a["t_hod"], sig_px=px, age_s=ag, chg=chg,
+                              dollar_m=w.get("dollar_m")), now)
                 continue
             due = now + pd.Timedelta(seconds=float(R["entry_delay_sec"]))
             self.rt_pend.append(dict(tk=tk, key=a["key"], level=a["level"], t_hod=a["t_hod"], sig_px=px, t_sig=now, due=due,
@@ -771,7 +830,8 @@ class VWLive:
                     if self.go else "")
                  + (f"{self.rt.title}: {self.rt.R['scan_sec']:g}초마다 +{self.rt.R['chg_min_pct']:g}% 검색 · 당일 고가 "
                     f"{self.rt.R['base_bars']}봉 쉬고 돌파 (토스 {self.rt.R['poll_sec']:g}초, 추격 +{self.rt.R['max_chase_pct']:g}%까지) · "
-                    f"{self.rt.R['entry_delay_sec']:g}초 딜레이 체결 · {self.rt.describe()} | " if self.rt else "") +
+                    + ("" if self.rt.signal_only else f"{self.rt.R['entry_delay_sec']:g}초 딜레이 체결 · ")
+                    + f"{self.rt.describe()} | " if self.rt else "") +
                  f"계좌 (전략마다 따로) 동시 {A['max_positions']} · "
                  f"종목당 {A['max_entries_per_ticker']}번 · -{A['day_stop_pct']:g}% · {A['loss_streak']}연패 {A['rest_min']}분 쉼 | "
                  + (f"현재가 토스 - {tq}" if self.toss.enabled else "현재가 야후 (토스 키 없음)"))

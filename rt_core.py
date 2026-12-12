@@ -16,6 +16,8 @@ rt_core.py - ⚡ 실시간돌파매매 판단 (모의, vw_live.py 의 RTPaper �
        그때 가격으로 청산, 진입 hold_min 분 지나면 청산 (둘 다 '시간 청산', 0 = 없음). 뉴욕 15:58 정리
        처음 (12/12 낮) 익절 +7 · 5분 안 +4.5% -> 12/12 저녁 20거래일 분석 뒤 익절 +3 · 5분 안 +2% · 최대 60분
        (청산 규칙 352개 전부 거래당 -0.9% 안팎 · 비용 전 0 = 돌파 진입에 우위 없음, 덜 나쁜 것으로 바꾼 것 - vw_config _설명 rt)
+[신호만] 12/12 밤 사용자 '모의매매는 하지말고 신호만 나오게' -> signal_only: 돌파 순간 🧪 알림 + 기록만 (종목당 하루
+       max_signals_per_ticker 번), 장 마감에 신호 목록. 위 청산 규칙은 signal_only 끄면 다시 쓰임
 """
 import numpy as np
 import pandas as pd
@@ -34,6 +36,8 @@ RT_DEFAULTS = {
     "max_quote_age_sec": 30,
     "early_min": 5,
     "early_need_pct": 4.5,
+    "signal_only": False,                # True = 돌파 알림만 (가상 매수·청산 없음) - 12/12 밤~ vw_config 에서 켬
+    "max_signals_per_ticker": 1,         # 신호만일 때 종목당 하루 알림 수
 }
 
 
