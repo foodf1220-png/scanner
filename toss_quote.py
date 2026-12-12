@@ -100,8 +100,10 @@ class TossQuote:
 
     def prices(self, symbols):
         """여러 종목 한 번에 {종목: (현재가, 시세 시각 epoch초 또는 None)} (같은 현재가 조회에 symbols=A,B,C - 12/12 서버에서
-        3종목 0.8초, 토스에 없는 종목은 결과에서 빠짐 확인). ⚡ 실시간돌파매매가 2초마다 씀. price() 는 그대로 (실전 bf_live)"""
-        symbols = [s for s in dict.fromkeys(symbols) if s]
+        3종목 0.8초, 토스에 없는 종목은 결과에서 빠짐 확인). ⚡ 실시간돌파매매가 2초마다 씀. price() 는 그대로 (실전 bf_live)
+        형식이 이상한 종목 (예: NOPE_X) 하나만 섞여도 전체가 HTTP 400 (12/12 서버 확인) -> 영문·숫자·점만 보내고,
+        그래도 400 이면 반씩 나눠 다시 물어 나머지는 받음 (한 종목짜리 400 = 없는 종목으로 보고 뺌)"""
+        symbols = [s for s in dict.fromkeys(symbols) if s and _SYM_OK(s)]
         if not symbols:
             return {}
         tok = None
@@ -121,10 +123,20 @@ class TossQuote:
             except urllib.error.HTTPError as e:
                 if e.code == 401 and attempt == 0:
                     continue
+                if e.code == 400:
+                    if len(symbols) == 1:
+                        return {}
+                    h = len(symbols) // 2
+                    return {**self.prices(symbols[:h]), **self.prices(symbols[h:])}
                 if e.code == 429:
                     self.pause_until = time.time() + 30
                 raise RuntimeError(f"토스 현재가(여러 종목) HTTP {e.code}") from None
         raise RuntimeError("토스 현재가(여러 종목): 토큰 재발급 후에도 401")
+
+
+def _SYM_OK(s):
+    """토스에 보낼 수 있는 종목 형식 (영문 대문자·숫자·점, 10자 이하)"""
+    return 0 < len(s) <= 10 and all(c.isascii() and (c.isupper() or c.isdigit() or c == ".") for c in s)
 
 
 def _epoch(s):

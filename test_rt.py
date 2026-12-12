@@ -136,6 +136,40 @@ class TossPrices(unittest.TestCase):
         self.assertNotIn("BAD", got)
         self.assertEqual(TQ.TossQuote.prices(t, []), {})
 
+    def test_bad_symbol_does_not_kill_batch(self):
+        """12/12 서버: 'NOPE_X' 하나 섞이면 전체 HTTP 400 -> 형식 안 맞는 건 안 보내고, 그래도 400 이면 반씩 나눠 나머지는 받음"""
+        import urllib.error
+        seen = []
+
+        class Resp(io.BytesIO):
+            headers = {}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+        def fake(req, timeout=None):
+            syms = req.full_url.split("symbols=")[1].split(",")
+            seen.append(syms)
+            if "XBAD" in syms:                                                       # 토스가 싫어하는 종목 (형식은 맞음)
+                raise urllib.error.HTTPError(req.full_url, 400, "bad", {}, io.BytesIO(b""))
+            return Resp(json.dumps({"result": [{"symbol": s, "lastPrice": "1.5"} for s in syms]}).encode())
+
+        orig = urllib.request.urlopen
+        urllib.request.urlopen = fake
+        try:
+            t = TQ.TossQuote.__new__(TQ.TossQuote)
+            t._get_token = lambda bad=None: "TOKEN"
+            t.pause_until = 0.0
+            got = t.prices(["AAA", "NOPE_X", "BRK-B", "XBAD", "CCC", "DD.B"])
+        finally:
+            urllib.request.urlopen = orig
+        self.assertEqual(seen[0], ["AAA", "XBAD", "CCC", "DD.B"])                    # 밑줄·하이픈 종목은 안 보냄
+        self.assertEqual(sorted(got), ["AAA", "CCC", "DD.B"])                        # XBAD 만 빠지고 나머지는 받음
+        self.assertEqual(t.pause_until, 0.0)
+
 
 class Flow(unittest.TestCase):
     """VWLive ⚡: 돌파 준비 -> 2초 현재가로 돌파 -> 8초 딜레이 뒤 체결 -> 익절·손절·5분 규칙"""
