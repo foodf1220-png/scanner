@@ -922,7 +922,8 @@ class VWLive:
                 self.log(f"[{cz.title}] {tk} 급등일 1분봉 없음 - 감시 안 함")
                 continue
             if abs(float(d1["Close"].iat[-1]) / x["close"] - 1) > 0.10:
-                self.log(f"[{cz.title}] {tk} 일봉·1분봉 종가가 10% 넘게 다름 (분할?) - 감시 안 함")
+                self.log(f"[{cz.title}] {tk} 종가 {money(x['close'])} 와 1분봉 마지막 {money(d1['Close'].iat[-1])} "
+                         f"({clk(d1.index[-1])}) 이 10% 넘게 다름 (분할 또는 1분봉 빠짐 - 급등 고점 모름) - 감시 안 함 (백테스트와 같음)")
                 continue
             info = CV.surge_info(d1, x["pc"], W_d)
             cz.mem[tk] = dict(info=info, post_d=CV.post_peak_bars(d1, info, P), chg=x["chg"], dollar=x["dollar"])
