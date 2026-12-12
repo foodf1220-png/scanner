@@ -26,6 +26,11 @@ vw_live.py - VWAP 2.5σ 양봉 모의매매 (서버 vw-paper.service, 평일 뉴
        (state/cz1_memory.json, 장 마감 때 오늘 급등도 저장) -> 급등일 1분봉으로 급등 시작·고점·시간 -> 오늘 3분봉 마감마다
        급등폭 50% 아래 매집 구간에서 거래량 1.2배 + 양봉·직전 종가 이상 (매수세 버전은 + 봉 위쪽 마감) + 매집 시간 >= 급등 시간
        이면 현재가로 가상 매수 -> 손절 지지 저점 -1% (최대 -10%), +10% 닿은 뒤 3분봉 첫 음봉에 청산, 15:58 정리
+[🔴 실전 C자리] 2026-12-12 밤 사용자 '실전매매 두가지로 (🚩 깃발 + 🎯 C자리) · 20% 비중 · 최대 5개'. vw_config cz.live 버전
+       (기본 3시간) 이 사는 봉이면 fl_signal_queue.jsonl 에 strategy=CZ (손절 계산용 지지 저점 L 포함) -> bot.py 자동매수 ->
+       monitor.py 가 실제 체결가로 손절 (지지 -1%, 최대 -10%) 토스 조건주문. 토스에 봉 API 가 없어서 '+10% 닿은 뒤 3분봉 첫 음봉'과
+       '3시간 안에 +10% 못 가면 정리'는 이 프로그램이 야후 1분봉으로 보고 strategy=CZ_EXIT 를 씀 -> bot.py 가 표시 -> monitor.py 시장가 매도.
+       +10% 기준은 신호 가격 (실제 체결가와 몇 센트 차이). 기록 state/cz1_live.json (재시작해도 이어서 추적)
 [기록] A: state/vw_state.json (열린 가상 포지션·오늘 신호, 재시작해도 이어감), state/vw_trades.jsonl (끝난 거래 + 신호 특징),
        state/vw_signals.jsonl (모든 신호 특징·버전별 결정) / B: state/go_state.json, go_trades.jsonl, go_signals.jsonl
        / ⚡: state/rt_state.json, rt_trades.jsonl, rt_signals.jsonl / 🎯: state/cz1_state.json, cz1_trades.jsonl, cz1_signals.jsonl
@@ -65,6 +70,7 @@ CZ_STATE_FILE = os.path.join(FC.STATE_DIR, "cz1_state.json")            # 🎯 C
 CZ_TRADES_FILE = os.path.join(FC.STATE_DIR, "cz1_trades.jsonl")
 CZ_SIGNALS_FILE = os.path.join(FC.STATE_DIR, "cz1_signals.jsonl")
 CZ_MEMORY_FILE = os.path.join(FC.STATE_DIR, "cz1_memory.json")          # 날짜별 +30% 급등 종목 (다음날 감시용 기억)
+CZ_LIVE_FILE = os.path.join(FC.STATE_DIR, "cz1_live.json")              # 🔴 실전 C자리 (12/12 밤~): 오늘 실전 신호 낸 종목 청산 추적
 FEAT_KEYS = ("gap", "vwap", "sigma", "sigma_pct", "lower", "dist_sigma", "dollar_m", "bar_open", "bar_close")
 
 
@@ -721,6 +727,9 @@ class VWLive:
         self.rt_next_scan, self.rt_err_t = None, 0.0
         self.cz = CZPaper(cfg, self.log, dry=check) if (cfg.get("cz") or {}).get("enabled") else None   # 🎯 C자리 V1.0 (12/12~)
         self.cz_last_bar = None
+        czl = (cfg.get("cz") or {}).get("live") or {}
+        self.cz_live = czl if (self.cz and czl.get("enabled")) else None   # 🔴 실전 C자리 (12/12 밤~)
+        self.cz_live_file, self.cz_lv, self.cz_lv_day = CZ_LIVE_FILE, {}, None
         self.live = cfg["live"] if (cfg.get("live") or {}).get("enabled") else None   # 실전 A (12/11~)
         self.queue = QUEUE
         self.kmin = min([self.P["sigma_k"]] + [VC.sigma_of(v, self.P) for v in self.paper.variants]
@@ -808,12 +817,104 @@ class VWLive:
                    rvol=None, score=None, block=None)
         self.log(f"🔴 [실전] {tk} A 신호 → 봇 ({src} ${px:.4g}, VWAP -{rec['dist_sigma']:.1f}σ · σ {rec['sigma_pct']:.1f}% · "
                  f"익절 ${rec['TP']} / 손절 ${rec['SL']} / {rec['hold_min']:g}분)")
+        self.queue_write(rec)
+        return rec
+
+    def queue_write(self, rec):
+        """실전 신호 파일에 한 줄 (--check · 시험은 self.check 라 안 씀)"""
         if self.check:
-            return rec
+            return
         os.makedirs(os.path.dirname(self.queue), exist_ok=True)
         with open(self.queue, "a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    # ───────── 🔴 실전 C자리 (12/12 밤~) ─────────
+    def cz_live_variant(self):
+        L = self.cz_live
+        return next((v for v in self.cz.variants if v["id"] == L.get("variant")), None) if L else None
+
+    def cz_live_load(self, day):
+        """오늘 실전 신호 낸 종목 (재시작해도 같은 종목 다시 안 사고, 청산 추적 이어감)"""
+        self.cz_lv_day, self.cz_lv = str(day), {}
+        try:
+            with open(self.cz_live_file, encoding="utf-8") as f:
+                d = json.load(f) or {}
+        except (OSError, ValueError):
+            return
+        if d.get("day") == str(day):
+            self.cz_lv = d.get("pos") or {}
+
+    def cz_live_save(self):
+        if self.check:
+            return
+        os.makedirs(os.path.dirname(self.cz_live_file), exist_ok=True)
+        tmp = self.cz_live_file + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(dict(day=self.cz_lv_day, pos=self.cz_lv), f, ensure_ascii=False)
+        os.replace(tmp, self.cz_live_file)
+
+    def cz_live_signal(self, tk, f, px, src, now):
+        """실전 버전 (cz.live.variant) 이 사는 봉 -> strategy=CZ 한 줄 (종목당 하루 한 번). 손절은 monitor.py 가 실제 체결가로
+        max(지지 L -1%, 체결가 -10%) 다시 계산 (plan). 청산 판단 (+10% 뒤 음봉 · 3시간) 은 cz_live_track"""
+        if tk in self.cz_lv:
+            return None
+        L, P, v = self.cz_live, self.cz.P, self.cz_live_variant()
+        lim = float(v.get("arm_within_min") or 0)
+        need = float(v.get("arm_within_pct") or P["arm_pct"])
+        SL = round_near(CV.stop_of(px, f["L"], P))
+        rec = dict(strategy=L.get("strategy", "CZ"), tk=tk, px=round(px, 6), px_src=src, title=L.get("name") or self.cz.title,
+                   t_detect=iso(now), bar=f["bar"], key=f"{tk}|{f['bar']}", L=f["L"], SL=SL, M=f["M"], S=f["S"], H=f["H"],
+                   chg_d=f["chg_d"], volx=f["volx"], ratio=f["ratio"], Ta=f["Ta"], variant=v["id"],
+                   plan=dict(kind="cz", L=f["L"], sl_buffer_pct=P["sl_buffer_pct"], max_risk_pct=P["max_risk_pct"],
+                             arm_pct=P["arm_pct"], arm_within_min=lim, need_pct=need, bar_min=P["bar_min"]), block=None)
+        self.cz_lv[tk] = dict(t_in=iso(now), px=px, arm=round_near(px * (1 + P["arm_pct"] / 100)),
+                              need=round_near(px * (1 + need / 100)), lim=lim, need_pct=need,
+                              arm_by=iso(now + pd.Timedelta(minutes=lim)) if lim else None,
+                              reached=False, armed=False, t_arm=None, done=None)
+        self.log(f"🔴 [실전 C자리] {tk} 신호 → 봇 ({src} {money(px)}, {v['name']}, 손절 {money(SL)} · +{P['arm_pct']:g}% "
+                 f"{money(self.cz_lv[tk]['arm'])} 뒤 3분봉 음봉" + (f" · {lim / 60:g}시간" if lim else "") + ")")
+        self.queue_write(rec)
+        self.cz_live_save()
         return rec
+
+    def cz_live_exit(self, tk, x, kind, why, now):
+        x["done"] = kind
+        self.log(f"🔴 [실전 C자리] {tk} 청산 요청 → 봇 ({why})")
+        self.queue_write(dict(strategy="CZ_EXIT", tk=tk, kind=kind, why=why, t_detect=iso(now), t_in=x["t_in"]))
+
+    def cz_live_track(self, now, one_min, bars3, t_bar):
+        """3분봉 마감마다 실전 C자리 청산 판단 (모의 CZPaper 와 같은 순서). 진입한 분 다음 1분봉부터 고가로 +10% 닿음 확인
+        (3시간 버전: 마감 시각 뒤 봉은 안 셈) -> 마감까지 못 닿았으면 cz_time / 닿은 봉부터 3분봉 음봉이면 cz_red.
+        손절·장 마감 청산은 monitor.py (토스 조건주문·시각). 실제 포지션이 없으면 (손절됨·안 삼) bot.py 가 요청을 무시"""
+        P, bm = self.cz.P, f"{self.cz.P['bar_min']}min"
+        changed = False
+        for tk, x in self.cz_lv.items():
+            if x.get("done"):
+                continue
+            b1 = one_min.get(tk)
+            if b1 is not None and len(b1):
+                t0 = pd.Timestamp(x["t_in"]).tz_convert(FC.ET_S).floor("min")
+                for t, b in b1[b1.index > t0].iterrows():
+                    if x.get("arm_by") and not x["reached"] and t >= pd.Timestamp(x["arm_by"]):
+                        break
+                    if not x["reached"] and b["High"] >= x["need"]:
+                        x["reached"], changed = True, True
+                    if not x["armed"] and b["High"] >= x["arm"]:
+                        x["armed"], x["t_arm"], changed = True, iso(t), True
+                        self.log(f"🔴 [실전 C자리] {tk} +{P['arm_pct']:g}% 닿음 (뉴욕 {t:%H:%M} 고가 {money(b['High'])}) - 3분봉 첫 음봉에 청산 요청")
+            if x.get("arm_by") and not x["reached"] and now >= pd.Timestamp(x["arm_by"]):
+                self.cz_live_exit(tk, x, "cz_time", f"{x['lim'] / 60:g}시간 안에 +{x['need_pct']:g}% 못 감", now)
+                changed = True
+                continue
+            b = bars3.get(tk)
+            if not x["armed"] or b is None or t_bar not in b.index or t_bar < pd.Timestamp(x["t_arm"]).tz_convert(FC.ET_S).floor(bm):
+                continue
+            B = CV.arrays(b[b.index <= t_bar])
+            if CV.reversal(P["exit"], len(B["t"]) - 1, B, CV.ema_of(B["c"], int(P["ema_len"]))):
+                self.cz_live_exit(tk, x, "cz_red", f"+{P['arm_pct']:g}% 뒤 3분봉 음봉 (뉴욕 {t_bar:%H:%M})", now)
+                changed = True
+        if changed:
+            self.cz_live_save()
 
     # ───────── 1분봉 마감 ─────────
     def papers(self):
@@ -928,6 +1029,8 @@ class VWLive:
     def cz_prepare(self, now, W):
         """하루 한 번: 전날 +30% 급등 기억 (장 전 야후 검색 > 기억 파일 > 일봉) + 급등일 1분봉으로 급등폭·시간·고점 뒤 3분봉"""
         cz, P = self.cz, self.cz.P
+        if self.cz_live:
+            self.cz_live_load(W["open"].date())
         D = CV.prev_trading_day(W["open"].date(), lambda d: FC.market_hours(d, self.c))
         mem, src = None, ""
         if now < W["open"]:
@@ -972,21 +1075,36 @@ class VWLive:
         self.cz_last_bar = t_bar
         tks = sorted(cz.mem)
         data = _pb().download(tks, period="1d", interval="1m", prepost=False)
-        bars3 = {}
+        bars3, one_min = {}, {}
         for tk in tks:
-            bt = CV.to_bars(before(FC.regular_1m(data.get(tk), W), t_bar + bm), P["bar_min"])
+            one_min[tk] = before(FC.regular_1m(data.get(tk), W), t_bar + bm)
+            bt = CV.to_bars(one_min[tk], P["bar_min"])
             bars3[tk] = pd.concat([cz.mem[tk]["post_d"], bt]) if len(bt) else cz.mem[tk]["post_d"]
+        if self.cz_lv:
+            try:
+                self.cz_live_track(now, one_min, bars3, t_bar)
+            except Exception as e:
+                self.log(f"🔴 [실전 C자리] 청산 추적 오류: {type(e).__name__}: {e}")
+                traceback.print_exc()
         cz.bar_exit(now, bars3, t_bar, self.quote, W)
         if now >= W["flat"]:
             return
+        lv = self.cz_live_variant()
         for tk in tks:
             hits = cz.check_bar(tk, bars3[tk], W, t_bar)
             if hits:
                 q = self.quote([tk], W)
-                if tk in q:
-                    cz.buy(tk, hits, q[tk][0], q[tk][1], now)
-                else:
+                if tk not in q:
                     self.log(f"[{cz.title}] {tk} 신호 - 현재가 없음, 안 삼")
+                    continue
+                f = next((f for v, f in hits if lv and v["id"] == lv["id"]), None)
+                if f is not None:                                           # 실전 먼저 (모의 알림·기록보다 빨리 봇에 전달)
+                    try:
+                        self.cz_live_signal(tk, f, q[tk][0], q[tk][1], now)
+                    except Exception as e:
+                        self.log(f"🔴 [실전 C자리] {tk} 신호 기록 오류: {type(e).__name__}: {e}")
+                        traceback.print_exc()
+                cz.buy(tk, hits, q[tk][0], q[tk][1], now)
 
     def go_time(self, W):
         return W["open"].normalize() + pd.Timedelta(minutes=VC._hm(self.go.G["check_et"]))
@@ -1158,7 +1276,12 @@ class VWLive:
                  + (f"현재가 토스 - {tq}" if self.toss.enabled else "현재가 야후 (토스 키 없음)"))
         L = self.live
         self.log(f"🔴 실전 A: {VC.sigma_of(L, P):g}σ · {self.paper.exit_text(L)} 신호를 {self.queue} 에 strategy={L.get('strategy', 'VW')} "
-                 f"(주문·실전 계좌 규칙은 bot.py·monitor.py)" if L else "실전 신호 없음 (vw_config live 꺼짐)")
+                 f"(주문·실전 계좌 규칙은 bot.py·monitor.py)" if L else "실전 A 신호 없음 (vw_config live 꺼짐)")
+        if self.cz_live:
+            v = self.cz_live_variant()
+            self.log(f"🔴 실전 C자리: {v['name'] if v else '버전 없음!'} · {self.cz.exit_text(v) if v else ''} 신호를 strategy="
+                     f"{self.cz_live.get('strategy', 'CZ')} 로, 청산 요청 (음봉·시간) 을 CZ_EXIT 로 {self.queue} 에"
+                     + (f" | 오늘 이미 신호 낸 종목 {', '.join(self.cz_lv)}" if self.cz_lv else ""))
         start = W["open"] + pd.Timedelta(minutes=1)
         while now_et() < start:
             time.sleep(min(30, max(1, (start - now_et()).total_seconds())))

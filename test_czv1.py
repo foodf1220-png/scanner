@@ -210,6 +210,8 @@ class RealConfig(unittest.TestCase):
         self.assertEqual([(v["id"], v["pa"], v.get("arm_within_min")) for v in c["variants"]],      # 12/12 밤 3시간 버전 2개 추가
                          [("기본", "stop", None), ("매수세", "buy", None), ("기본180", "stop", 180), ("매수세180", "buy", 180)])
         self.assertEqual(P["min_price"], 1.0)                                      # 12/12 밤 전체 가격 -> '1달러 이상으로 바꿔줘'
+        self.assertEqual(c["live"], {"enabled": True, "variant": "기본180", "strategy": "CZ", "name": "🎯 C자리 +10"})   # 12/12 밤 실전
+        self.assertIn(c["live"]["variant"], [v["id"] for v in c["variants"]])
 
     def test_memory_from_quotes(self):
         ep = lambda x: pd.Timestamp(D).date() if x == 1 else pd.Timestamp("2026-11-30").date()
@@ -229,6 +231,7 @@ class Flow(unittest.TestCase):
         self.now = None
         self.L = VL.VWLive(CFG, check=True)                                        # check: A·⚡·실전 기록 안 씀
         self.L.log = self.logs.append
+        self.L.queue, self.L.cz_live_file = self.f("q.jsonl"), self.f("live.json")  # 실수로 써도 임시 파일 (실제 신호 파일 아님)
         self.cz = VL.CZPaper(CFG, log=self.logs.append, state_file=self.f("st.json"), trades_file=self.f("tr.jsonl"),
                              signals_file=self.f("sg.jsonl"), sender=self.sent.append, memory_file=self.f("mem.json"))
         self.cz.start_day(T)
@@ -417,6 +420,94 @@ class Flow(unittest.TestCase):
 
     def test_papers_include_cz(self):
         self.assertIn(self.cz, self.L.papers())
+
+    def test_check_mode_writes_no_live_files(self):
+        self.buy()
+        self.assertTrue(any("🔴 [실전 C자리] ABC 신호 → 봇" in x for x in self.logs))
+        self.assertFalse(os.path.exists(self.f("q.jsonl")) or os.path.exists(self.f("live.json")))
+
+
+class LiveCZ(unittest.TestCase):
+    """12/12 밤 사용자 '실전매매 두가지로 · 20% · 최대 5개': 실전 버전 (기본 3시간) 이 사는 봉 -> 신호 파일에 strategy=CZ (종목당 하루 한 번),
+    +10% 닿은 뒤 3분봉 첫 음봉 / 3시간 안에 +10% 못 감 -> CZ_EXIT (bot.py -> monitor.py 시장가 매도). 임시 신호 파일만 씀"""
+    setUp, tearDown, f, prep, step, buy = Flow.setUp, Flow.tearDown, Flow.f, Flow.prep, Flow.step, Flow.buy
+
+    def q(self):
+        if not os.path.exists(self.f("q.jsonl")):
+            return []
+        with open(self.f("q.jsonl"), encoding="utf-8") as fh:
+            return [json.loads(x) for x in fh]
+
+    def live(self):
+        with open(self.f("live.json"), encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def go(self):
+        self.L.check = False                                                       # 신호 파일 = setUp 의 임시 파일
+        self.buy()
+
+    def test_signal_written_once(self):
+        self.go()
+        (r,) = self.q()
+        self.assertEqual((r["strategy"], r["tk"], r["px"], r["L"], r["SL"], r["variant"], r["bar"], r["block"]),
+                         ("CZ", "ABC", 2.28, 2.2, 2.18, "기본180", "10:12", None))      # 손절 max(2.2 -1%, 2.28 -10%)
+        self.assertEqual(r["plan"], dict(kind="cz", L=2.2, sl_buffer_pct=1.0, max_risk_pct=10.0, arm_pct=10.0, arm_within_min=180.0,
+                                         need_pct=10.0, bar_min=3))
+        lv = self.live()
+        self.assertEqual(lv["day"], T)
+        x = lv["pos"]["ABC"]
+        self.assertEqual((x["arm"], x["need"], x["arm_by"], x["armed"], x["done"]), (2.51, 2.51, FC.iso(at(T, "13:15", 7)), False, None))
+        L2 = VL.VWLive(CFG, check=True)                                              # 재시작: 같은 종목 다시 안 냄
+        L2.log, L2.queue, L2.cz_live_file, L2.cz, L2.uni = self.logs.append, self.f("q.jsonl"), self.f("live.json"), self.cz, UNI
+        L2.check = False
+        L2.cz_prepare(at(T, "11:00"), WT)
+        self.assertEqual(list(L2.cz_lv), ["ABC"])
+        self.assertIsNone(L2.cz_live_signal("ABC", self.cz.open[0]["feat"], 2.3, "토스", at(T, "11:00")))
+        self.assertEqual(len(self.q()), 1)
+
+    def test_arm_then_first_red_bar_requests_exit(self):
+        self.go()
+        self.px["ABC"] = 2.54
+        self.step("10:18")                                                         # 10:17 고가 2.53 >= 2.51 닿음, 10:15 봉 양봉
+        self.assertEqual((self.live()["pos"]["ABC"]["armed"], self.live()["pos"]["ABC"]["t_arm"]), (True, FC.iso(at(T, "10:17"))))
+        self.step("10:21")                                                         # 10:18 봉 양봉
+        self.assertEqual(len(self.q()), 1)
+        self.px["ABC"] = 2.45
+        self.step("10:24")                                                         # 10:21 봉 음봉 -> 청산 요청
+        r = self.q()[-1]
+        self.assertEqual((r["strategy"], r["tk"], r["kind"], r["why"], r["t_in"]),
+                         ("CZ_EXIT", "ABC", "cz_red", "+10% 뒤 3분봉 음봉 (뉴욕 10:21)", FC.iso(at(T, "10:15", 7))))
+        self.assertEqual(self.live()["pos"]["ABC"]["done"], "cz_red")
+        self.step("10:27")
+        self.assertEqual(len(self.q()), 2)                                         # 한 번만
+
+    def test_red_bar_before_arm_holds(self):
+        self.go()
+        b = m1(T, "10:15", [(2.28, 2.30, 2.25, 2.26, 1e4)] * 6)
+        self.L.cz_live_track(at(T, "10:21", 6), {"ABC": b}, {"ABC": CV.to_bars(b, 3)}, at(T, "10:18"))
+        self.assertEqual((len(self.q()), self.L.cz_lv["ABC"]["armed"]), (1, False))
+
+    def test_three_hours_without_plus10_requests_exit(self):
+        """진입 10:15:07 -> 13:15:07 까지 +10% (2.51) 못 닿음 -> 정리 요청. 마감 뒤 봉 (13:16 고가 2.60) 은 안 셈 (백테스트·모의와 같음)"""
+        self.go()
+        b = m1(T, "10:16", [(2.30, 2.40, 2.28, 2.35, 1e4)]).combine_first(m1(T, "13:16", [(2.40, 2.60, 2.40, 2.55, 1e4)]))
+        self.L.cz_live_track(at(T, "13:15", 6), {"ABC": b}, {}, at(T, "13:12"))
+        self.assertEqual(len(self.q()), 1)
+        self.L.cz_live_track(at(T, "13:18", 7), {"ABC": b}, {}, at(T, "13:15"))
+        r = self.q()[-1]
+        self.assertEqual((r["strategy"], r["kind"], r["why"]), ("CZ_EXIT", "cz_time", "3시간 안에 +10% 못 감"))
+        self.assertEqual((self.L.cz_lv["ABC"]["reached"], self.live()["pos"]["ABC"]["done"]), (False, "cz_time"))
+
+    def test_reached_in_time_no_time_exit(self):
+        self.go()
+        b = m1(T, "10:16", [(2.30, 2.52, 2.28, 2.35, 1e4)])
+        self.L.cz_live_track(at(T, "13:18", 7), {"ABC": b}, {}, at(T, "13:15"))
+        self.assertEqual((len(self.q()), self.L.cz_lv["ABC"]["armed"]), (1, True))   # 닿았으면 음봉 청산만 기다림
+
+    def test_live_off_no_signal(self):
+        self.L.check, self.L.cz_live = False, None
+        self.buy()
+        self.assertEqual((self.q(), len(self.cz.open)), ([], 4))                   # 모의는 그대로
 
 
 if __name__ == "__main__":

@@ -305,6 +305,193 @@ class BotText(unittest.TestCase):
         self.assertTrue(self.edits[-1][0].endswith("\n⏭ 안 삼 - 2종목 보유 중 (AAA, BBB)"))
 
 
+CZ_ENV = dict(EXIT_MODE="pct", TP_PCT="5", SL_PCT="5", MAX_HOLD_MIN="0", FEE_PCT="0", BE_TRIGGER_PCT="1000",
+              ACCEPT_STRATEGY="BF,CZ", MAX_POSITIONS="5", POSITION_PCT="20", CASH_RESERVE_PCT="0", FORCE_EXIT_KST="05:30")   # 12/12 밤 실전 두 가지
+CZ_PLAN = dict(kind="cz", L=2.2, sl_buffer_pct=1.0, max_risk_pct=10.0, arm_pct=10.0, arm_within_min=180.0, need_pct=10.0, bar_min=3)
+
+
+class CZToss(Held):
+    """보유 CODX + 조건주문 (등록·조회·취소) + 시장가 매도 기록"""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.conds, self.sells, self.cancelled = {}, [], []
+
+    def urlopen(self, req, timeout=None):
+        url, m = req.full_url, req.get_method()
+        if "/conditional-orders" in url:
+            if m == "POST":
+                d = json.loads(req.data)
+                cid = f"C{len(self.conds) + 1}"
+                self.conds[cid] = (d["first"]["orderSide"], d["first"]["triggerPrice"], d["quantity"])
+                return self.resp({"result": {"conditionalOrderId": cid}})
+            cid = url.rsplit("/", 1)[-1]
+            if cid not in self.conds:
+                raise self.err(404, "not-found", "없음")
+            if m == "DELETE":
+                self.cancelled.append(cid)
+                self.conds.pop(cid)
+            return self.resp({"result": {}})
+        if "/orders" in url and m == "POST" and json.loads(req.data)["side"] == "SELL":
+            self.sells.append(int(json.loads(req.data)["quantity"]))
+            return self.resp({"result": {"orderId": f"S{len(self.sells)}"}})
+        return super().urlopen(req, timeout)
+
+
+class CZLive(unittest.TestCase):
+    """12/12 밤 사용자 '실전매매 두가지로 (🚩 깃발 + 🎯 C자리) · 20% 비중 · 최대 5개'. C자리 = strategy CZ (plan 으로 손절 계산,
+    익절 조건주문 없음) + CZ_EXIT (vw_live 가 본 3분봉 음봉 · 3시간) -> bot.py close_req -> monitor.py 시장가 매도"""
+
+    def setUp(self):
+        self._env = {k: os.environ.get(k) for k in CZ_ENV}
+        os.environ.update(CZ_ENV)
+        for f in ("tok.json", "tok.json.lock", "pos.json", "day.json"):
+            p = os.path.join(TMP, f)
+            if os.path.exists(p):
+                os.remove(p)
+        import bot
+        import monitor
+        self.B, self.M = importlib.reload(bot), importlib.reload(monitor)
+        self.M.DAY_FILE = os.path.join(TMP, "day.json")
+        self.M.is_market_open = lambda now=None: True
+        self.M.is_flatten_time = lambda now=None: False
+        self.edits, self.sent, self.runs = [], [], []
+        self.B.edit_message = lambda chat, mid, text, buttons=None: self.edits.append((text, buttons))
+        self.B.send_message = lambda chat, text, buttons=None: self.sent.append(text) or 7
+        self.B.run_monitor_now = lambda: self.runs.append(1)
+        self.M.send_message = lambda chat, text: self.sent.append(text)
+        self._orig = urllib.request.urlopen
+
+    def tearDown(self):
+        urllib.request.urlopen = self._orig
+        for k, v in self._env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def sig(self, age_sec=5, **kw):
+        t = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=age_sec)).isoformat()
+        return dict(dict(strategy="CZ", tk="CODX", px=2.45, t_detect=t, L=2.2, SL=2.21, M=2.5, S=1.6, H=3.4, chg_d=41.0, volx=2.0,
+                         ratio=1.5, Ta=60.0, variant="기본180", plan=CZ_PLAN, block=None), **kw)
+
+    def test_names(self):
+        self.assertEqual(self.B.strat_name("CZ"), "🎯 C자리 +10")
+        self.assertEqual(self.B.strategy_line(), "실전 🚩 깃발 +5 · 익절 +5% / 손절 -5%\n실전 🎯 C자리 +10 · 손절 지지 -1% (최대 -10%) · "
+                                                 "+10% 뒤 3분봉 첫 음봉 · 3시간 안에 못 가면 정리")
+        s = self.sig()
+        self.assertEqual(self.B.signal_text(s).split("\n")[1], "어제 +41% 급등 반값 $2.50 아래 매집 · 거래량 2.0배 · 손절 약 $2.21 (지지 $2.20 -1%)")
+
+    def test_auto_approve_20pct_and_plan(self):
+        urllib.request.urlopen = FakeToss(5000.0, 2.45).urlopen
+        store.save_positions({"AAA": {"status": "OPEN", "budget": 1000, "source": "BF"}})
+        st = {"signals": {"1": self.sig()}}
+        self.B.auto_approve(st, "1", 99)
+        p = store.load_positions()["CODX"]
+        self.assertEqual((p["status"], p["source"], p["plan"], p["budget"]), ("APPROVED", "CZ", CZ_PLAN, round(6000 * 0.2, 2)))
+        self.assertIn("(계좌 20%)", self.edits[-1][0])
+        self.assertIn("2/5종목", self.edits[-1][0])
+
+    def test_cz_exit_marks_close_and_runs_monitor(self):
+        store.save_positions({"CODX": {"status": "OPEN", "source": "CZ", "plan": CZ_PLAN}})
+        self.B.on_signal({"signals": {}}, dict(strategy="CZ_EXIT", tk="CODX", kind="cz_red", why="+10% 뒤 3분봉 음봉 (뉴욕 10:21)",
+                                               t_detect=self.sig()["t_detect"]))
+        p = store.load_positions()["CODX"]
+        self.assertEqual((p["close_req"], p["close_req_why"], len(self.runs), self.sent), ("cz_red", "+10% 뒤 3분봉 음봉 (뉴욕 10:21)", 1, []))
+
+    def test_cz_exit_ignored_unless_cz_position(self):
+        store.save_positions({"CODX": {"status": "OPEN", "source": "BF"}})       # 같은 종목을 깃발로 보유
+        ex = dict(strategy="CZ_EXIT", tk="CODX", kind="cz_time", why="3시간", t_detect=self.sig()["t_detect"])
+        self.B.on_signal({"signals": {}}, ex)
+        self.assertNotIn("close_req", store.load_positions()["CODX"])
+        store.save_positions({})
+        self.B.on_signal({"signals": {}}, ex)                                       # 손절로 이미 정리
+        self.assertEqual((store.load_positions(), self.runs), ({}, []))
+        store.save_positions({"CODX": {"status": "APPROVED", "source": "CZ"}})     # 주문 전이면 승인 취소
+        self.B.on_signal({"signals": {}}, ex)
+        self.assertEqual(store.load_positions(), {})
+        store.save_positions({"CODX": {"status": "OPEN", "source": "CZ"}})         # 30분 넘게 지난 요청
+        self.B.on_signal({"signals": {}}, dict(ex, t_detect=self.sig(age_sec=1900)["t_detect"]))
+        self.assertNotIn("close_req", store.load_positions()["CODX"])
+
+    def test_cz_exit_not_accepted_when_cz_off(self):
+        os.environ["ACCEPT_STRATEGY"] = "BF"
+        B = importlib.reload(self.B)
+        B.run_monitor_now = lambda: self.runs.append(1)
+        store.save_positions({"CODX": {"status": "OPEN", "source": "CZ"}})
+        B.on_signal({"signals": {}}, dict(strategy="CZ_EXIT", tk="CODX", kind="cz_red", why="x", t_detect=self.sig()["t_detect"]))
+        self.assertNotIn("close_req", store.load_positions()["CODX"])
+
+    def test_levels_from_actual_fill(self):
+        M = self.M
+        pos = {"plan": CZ_PLAN}
+        self.assertEqual(M.levels_for(pos, 2.46), (2.21, None))                  # max(2.2 x 0.99, 2.46 x 0.9 = 2.214)
+        self.assertEqual(M.levels_for(pos, 2.30), (2.18, None))                  # 지지 2.2 -1% = 2.178
+        self.assertIsNone(M.levels_for(pos, 2.15))                               # 체결가가 손절가 아래
+        self.assertEqual(M.levels_for({"signal_low": 2.0}, 2.40), (2.28, 2.52))  # 깃발은 그대로 -5% / +5%
+
+    def test_fill_message(self):
+        M = self.M
+        now = M.datetime.now(M.ET)
+        M.flatten_time = lambda n: now + M.timedelta(minutes=400)
+        urllib.request.urlopen = Held(400, 2.46).urlopen
+        store.save_positions({"CODX": {"status": "PENDING", "chat_id": "1", "account_seq": "ACC", "order_qty": 400, "first_qty": 400,
+                                       "base_qty": 0, "base_avg": 0, "ordered_at": M.now_iso(), "source": "CZ", "plan": CZ_PLAN}})
+        M.manage_open = lambda *a, **k: None
+        M.handle_pending(M.toss_get_token(), "CODX", store.load_positions()["CODX"])
+        p = store.load_positions()["CODX"]
+        self.assertEqual((p["status"], p["SL"], p["TP"]), ("OPEN", 2.21, None))
+        dead = M.datetime.fromisoformat(p["filled_at"]) + M.timedelta(minutes=180)
+        flat = now + M.timedelta(minutes=400)
+        self.assertEqual(self.sent[-1], "✅ <b>CODX</b> 매수 체결 $2.46 × 400주 ($984.00)\n"
+                                        f"손절 $2.21 (-10.2%) · +10% 뒤 3분봉 첫 음봉 · {dead.astimezone(M.KST):%H:%M} 까지 +10% 못 가면 정리"
+                                        f" · {flat.astimezone(M.KST):%H:%M} 전량 청산")
+
+    def open_pos(self, **kw):
+        store.save_positions({"CODX": dict(dict(status="OPEN", chat_id="1", account_seq="ACC", buy_price=2.46, quantity=400, base_qty=0,
+                                                filled_at=self.M.now_iso(), source="CZ", plan=CZ_PLAN, SL=2.21, TP=None,
+                                                exits_announced=True), **kw)})
+        return store.load_positions()["CODX"]
+
+    def test_only_stop_conditional(self):
+        T = CZToss(400, 2.46)
+        urllib.request.urlopen = T.urlopen
+        M = self.M
+        M.manage_open(M.toss_get_token(), "CODX", self.open_pos())
+        self.assertEqual(list(T.conds.values()), [("SELL", "2.21", "400")])     # 손절 하나, 익절 조건주문 없음
+        p = store.load_positions()["CODX"]
+        self.assertEqual((p["sl_id"], p.get("tp_id"), p["status"]), ("C1", None, "OPEN"))
+        M.manage_open(M.toss_get_token(), "CODX", p)                             # 다음 실행: 살아 있으면 그대로
+        self.assertEqual(len(T.conds), 1)
+        self.assertEqual(self.sent, [])
+
+    def test_close_request_sells_and_reports(self):
+        T = CZToss(400, 2.71)
+        urllib.request.urlopen = T.urlopen
+        M = self.M
+        M.save_day(dict(date=f"{M.datetime.now(M.ET):%Y-%m-%d}", start_eq=5000.0, realized=0.0))
+        T.conds["C1"] = ("SELL", "2.21", "400")
+        pos = self.open_pos(sl_id="C1", close_req="cz_red", close_req_why="+10% 뒤 3분봉 음봉 (뉴욕 10:21)")
+        M.manage_open(M.toss_get_token(), "CODX", pos)
+        p = store.load_positions()["CODX"]
+        self.assertEqual((T.sells, T.cancelled, p["status"], p["close_kind"], p["sl_id"]), ([400], ["C1"], "CLOSING", "cz_red", None))
+        T.qty = 0                                                                 # 매도 체결
+        M.handle_closing(M.toss_get_token(), "CODX", p)
+        self.assertEqual(store.load_positions(), {})
+        self.assertTrue(self.sent[-1].startswith("🟢 <b>3분봉 음봉 청산</b> · <b>CODX</b> <b>+10.2%</b> (+$100.00)"), self.sent[-1])
+
+    def test_time_close_label(self):
+        self.assertEqual(self.M.exit_label("cz_time"), "시간 정리 (+10% 못 감)")
+
+    def test_stop_hit_resolves_as_stop(self):
+        T = CZToss(0, 2.20)                                                       # 토스 손절 조건주문 실행 -> 보유 0
+        urllib.request.urlopen = T.urlopen
+        M = self.M
+        M.manage_open(M.toss_get_token(), "CODX", self.open_pos(sl_id="C9"))   # C9 = not-found (실행됨)
+        self.assertEqual(store.load_positions(), {})
+        self.assertTrue(self.sent[-1].startswith("🔴 <b>손절</b> · <b>CODX</b> <b>-10.2%</b>"), self.sent[-1])
+
+
 if __name__ == "__main__":
     try:
         unittest.main(verbosity=1)

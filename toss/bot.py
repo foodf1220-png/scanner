@@ -5,6 +5,8 @@ bot.py - 토스 자동매수 봇 (실전 신호 → 자동 승인 → monitor.py
 [흐름]
   1. 신호 프로그램이 매수 신호를 낼 때마다 state/fl_signal_queue.jsonl 에 한 줄 기록
      2026-12-11~ 실전 = 😊 반등 +4 (A 바닥 반등, vw_live.py, strategy=VW, bot.env ACCEPT_STRATEGY=VW). Bull Flag 는 모의로 감 (이 파일에 안 씀)
+     2026-12-12~ 🚩 깃발 +5 (bf_live.py, strategy=BF). 12/12 밤~ 🎯 C자리 +10 도 같이 (vw_live.py, strategy=CZ, ACCEPT_STRATEGY=BF,CZ,
+     종목당 20% · 최대 5종목). C자리 청산 요청 strategy=CZ_EXIT (+10% 뒤 3분봉 음봉 · 3시간) -> 그 포지션에 close_req 표시 -> monitor.py 매도
      알림 (12/11 가독성): 신호 두 줄 (전략 · 종목 가격 · 시각 / 이유) + 자동 매수 한 줄 (금액 · 비중 · 주수 · 자리)
   2. bot.py 가 새 줄을 읽음 (2분 넘게 지난 신호는 무시)
   3. 토스 API: 토큰 → 계좌 → 달러 예수금 (+ 현재가) 조회 (toss_api_docs.md 규격)
@@ -51,7 +53,9 @@ HERE           = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE     = os.path.join(HERE, "bot_state.json")
 SIGNAL_QUEUE   = os.environ.get("FL_SIGNAL_QUEUE", "/home/ubuntu/scanner/state/fl_signal_queue.jsonl")
 ACCEPT         = {x.strip() for x in os.environ.get("ACCEPT_STRATEGY", "BF").split(",") if x.strip()}   # 실전으로 받을 전략
-STRATEGY_NAME  = {"BF": "🚩 깃발", "FL": "FL", "VW": "😊 반등"}    # VW = vw_live.py A (12/11~ 실전). 이름 뒤 익절 % 는 strat_name
+STRATEGY_NAME  = {"BF": "🚩 깃발", "FL": "FL", "VW": "😊 반등", "CZ": "🎯 C자리"}    # 이름 뒤 익절 % 는 strat_name
+CZ_ARM_PCT     = os.environ.get("CZ_ARM_PCT", "10")                 # C자리: +10% 닿은 뒤 3분봉 첫 음봉 (vw_live 가 판단)
+CZ_EXIT_MAX_AGE_SEC = 1800        # C자리 청산 요청은 30분 지난 것까지 처리 (봇 재시작 때 밀린 요청)
 MONITOR_LOG    = os.environ.get("MONITOR_LOG", "/home/ubuntu/monitor.log")
 
 MAX_POSITIONS      = int(os.environ.get("MAX_POSITIONS", "3"))
@@ -227,6 +231,8 @@ def account_plan(buying_power, positions):
 def strat_name(code):
     """전략 이름 (12/11 사용자: 한눈에 - 이모지 + 두 글자 + 익절 %). 실전으로 받는 전략이면 bot.env TP_PCT 를 붙임 -> '😊 반등 +4'"""
     name = STRATEGY_NAME.get(code, code)
+    if code == "CZ":                                          # C자리는 bot.env TP_PCT 와 무관 (+10% 뒤 음봉)
+        return f"{name} +{float(CZ_ARM_PCT):g}"
     tp = os.environ.get("TP_PCT")
     if code in ACCEPT and tp and os.environ.get("EXIT_MODE", "fl").lower() == "pct":
         name += f" +{float(tp):g}"
@@ -234,19 +240,29 @@ def strat_name(code):
 
 
 def strategy_line():
-    """실전 전략 · 익절·손절·최대 보유 (서버 bot.env - monitor.py 가 쓰는 값 그대로)"""
-    names = " + ".join(strat_name(a) for a in sorted(ACCEPT))
-    tp, sl = os.environ.get("TP_PCT"), os.environ.get("SL_PCT")
-    hold = float(os.environ.get("MAX_HOLD_MIN") or 0)
-    ex = f" · 익절 +{tp}% / 손절 -{sl}%" if os.environ.get("EXIT_MODE", "fl").lower() == "pct" and tp and sl else ""
-    return f"실전 {names}{ex}" + (f" · 최대 {hold:g}분" if hold else "")
+    """실전 전략 · 익절·손절·최대 보유 (서버 bot.env - monitor.py 가 쓰는 값 그대로). C자리는 따로 (청산 방식이 다름)"""
+    base = sorted(ACCEPT - {"CZ"})
+    parts = []
+    if base:
+        names = " + ".join(strat_name(a) for a in base)
+        tp, sl = os.environ.get("TP_PCT"), os.environ.get("SL_PCT")
+        hold = float(os.environ.get("MAX_HOLD_MIN") or 0)
+        ex = f" · 익절 +{tp}% / 손절 -{sl}%" if os.environ.get("EXIT_MODE", "fl").lower() == "pct" and tp and sl else ""
+        parts.append(f"{names}{ex}" + (f" · 최대 {hold:g}분" if hold else ""))
+    if "CZ" in ACCEPT:
+        parts.append(f"{strat_name('CZ')} · 손절 지지 -1% (최대 -10%) · +{float(CZ_ARM_PCT):g}% 뒤 3분봉 첫 음봉 · "
+                     f"3시간 안에 못 가면 정리")
+    return "\n".join("실전 " + p for p in parts)
 
 
 def signal_text(s):
     """신호 두 줄 (12/11 가독성): 전략 · 종목 가격 · 한국 시각 / 왜 샀는지. 익절·손절가는 체결 알림(monitor.py)에"""
     strat = strat_name(s.get("strategy", "FL"))
     lines = [f"{strat} · <b>{html.escape(s['tk'])}</b> {money(s['px'])} · {ts(s['t_detect']).astimezone(KST):%H:%M}"]
-    if s.get("dist_sigma") is not None:                      # 😊 반등 (vw_live.py A)
+    if s.get("strategy") == "CZ":                            # 🎯 C자리 (vw_live.py, 12/12 밤~)
+        lines.append(f"어제 +{s.get('chg_d') or 0:.0f}% 급등 반값 {money(s['M'])} 아래 매집 · 거래량 {s.get('volx') or 0:.1f}배 · "
+                     f"손절 약 {money(s['SL'])} (지지 {money(s['L'])} -1%)")
+    elif s.get("dist_sigma") is not None:                    # 😊 반등 (vw_live.py A)
         lines.append(f"VWAP 아래 {s['dist_sigma']:.1f}σ 반등 · 갭 +{s.get('gap') or 0:.0f}%")
     elif s.get("trigger"):                                   # 🚩 깃발 = Bull Flag (bf_live.py)
         lines.append(f"기준가 {money(s['trigger'])} 돌파 · 깃대 +{s.get('pole_pct', 0):.1f}% · 눌림 {s.get('pb_bars', 0)}봉")
@@ -328,6 +344,8 @@ def auto_approve(state, sid, message_id):
         positions[tk] = dict(symbol=tk, status="APPROVED", chat_id=TG_CHAT, message_id=message_id, budget=amount,
                              signal_low=s.get("L"), stop=s.get("SL"), target=s.get("TP"), signal_price=s.get("px"),
                              signal_id=sid, approved_at=now_utc().isoformat(), source=s.get("strategy", "FL"))
+        if s.get("plan"):                                         # C자리: monitor.py 가 실제 체결가로 손절 계산 (익절 조건주문 없음)
+            positions[tk]["plan"] = s["plan"]
         save_positions(positions)
         n = len(positions)
     entered.setdefault(today, []).append(tk)                      # 당일 매매 기록 (ALLOW_REENTRY=false 면 재진입 금지에 씀)
@@ -346,6 +364,10 @@ def on_signal(state, s):
             send_message(TG_CHAT, s.get("text") or "📝 모의 결과 (내용 없음)")
             log(f"모의 결과 알림 보냄 ({s.get('day')})")
         return
+    if s.get("strategy") == "CZ_EXIT":                       # C자리 청산 요청 (vw_live: +10% 뒤 3분봉 음봉 · 3시간)
+        if "CZ" in ACCEPT:
+            cz_exit(s)
+        return
     if s.get("strategy", "FL") not in ACCEPT:                 # 실전은 정한 전략만 (FL·BF_PAPER 모의 신호는 무시)
         return
     age = (now_utc() - ts(s["t_detect"])).total_seconds()
@@ -362,6 +384,31 @@ def on_signal(state, s):
         return
     mid = send_message(TG_CHAT, f"{signal_text(s)}\n⏳ 예수금 확인 중…")
     auto_approve(state, sid, mid)
+
+
+def cz_exit(s):
+    """C자리 포지션에 청산 요청 표시 (close_req) -> monitor.py 바로 실행 (시장가 매도·결과 알림은 monitor). 알림 없음
+    C자리로 산 포지션이 아니면 (손절로 이미 정리·자리 없어 안 삼·같은 종목을 깃발로 보유) 무시"""
+    tk = s["tk"]
+    age = (now_utc() - ts(s["t_detect"])).total_seconds()
+    if age > CZ_EXIT_MAX_AGE_SEC:
+        log(f"{tk} C자리 청산 요청이 {age:.0f}초 지나서 건너뜀 ({s.get('why')})")
+        return
+    with positions_lock():
+        positions = load_positions()
+        p = positions.get(tk)
+        if not p or p.get("source") != "CZ" or p.get("status") == "CLOSING" or p.get("close_req"):
+            log(f"{tk} C자리 청산 요청 ({s.get('why')}) - 해당 포지션 없음 ({(p or {}).get('source')}/{(p or {}).get('status')}), 무시")
+            return
+        if p.get("status") == "APPROVED":                         # 아직 주문 전이면 매수 취소
+            positions.pop(tk)
+            save_positions(positions)
+            log(f"{tk} C자리 청산 요청 ({s.get('why')}) - 아직 주문 전이라 승인 취소")
+            return
+        p.update(close_req=s.get("kind") or "cz_red", close_req_why=s.get("why") or "C자리 청산", close_req_at=now_utc().isoformat())
+        save_positions(positions)
+    log(f"{tk} C자리 청산 요청 ({s.get('why')}) → monitor.py")
+    run_monitor_now()
 
 
 def handle_cancel(cq, symbol):
