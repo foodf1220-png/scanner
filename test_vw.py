@@ -156,7 +156,8 @@ class Core(unittest.TestCase):
         self.assertEqual(CFG["title"], "😊 반등 +4")
         g = CFG["go"]
         self.assertEqual((g["enabled"], g["title"], g["variants"]),
-                         (True, "🚀 급등 +3", [{"id": "B", "name": "10시 5점 만점", "tp_pct": 3.0, "sl_pct": 6.0, "hold_min": 0}]))
+                         (False, "🚀 급등 +3", [{"id": "B", "name": "10시 5점 만점", "tp_pct": 3.0, "sl_pct": 6.0, "hold_min": 0}]))
+        # 12/12 사용자 '급등 바꿀꺼야' -> 꺼짐, 대신 ⚡ 실시간돌파매매 (test_rt.py). B 코드·시험은 그대로 (다시 켤 때 대비)
         G = GC.go_cfg(CFG)
         self.assertEqual((G["check_et"], G["score_min"], G["hi_after_min"], G["above_vwap_pct"], G["range_pos_min"], G["gap_min_pct"],
                           G["min_price"], G["min_dollar_vol"]), ("10:00", 5, 10, 70.0, 0.6, 10.0, 1.0, 1e6))
@@ -446,7 +447,7 @@ class Live(Base):
 
     def live(self, pb, go=None, cfg=CFG4):
         VL._pb = lambda: pb
-        L = VL.VWLive(cfg)
+        L = VL.VWLive(dict(cfg, rt=dict(cfg.get("rt") or {}, enabled=False)))   # ⚡ 는 test_rt.py (실제 state/rt_* 안 건드림)
         L.toss, L.paper, L.go, L.log = NoToss(), self.R, go, (lambda m: None)    # go: B (없으면 끔 - 실제 state 파일 안 건드림)
         L.queue = os.path.join(self.tmp, "q.jsonl")                              # 실전 신호 파일 대신 (실제 파일 안 건드림)
         self.R.tick_sec = 0

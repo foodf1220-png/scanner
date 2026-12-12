@@ -16,9 +16,14 @@ vw_live.py - VWAP 2.5σ 양봉 모의매매 (서버 vw-paper.service, 평일 뉴
   뉴욕 15:58: 남은 가상 포지션 정리 + 🧪 모의매매 텔레그램에 하루 요약 (전략마다 따로)
 [두 전략] (12/08 사용자: 두 가지 나눠서 제목, 각각 누적 수익률·승률)
   😊 반등 (A 바닥 반등) = 위 VWAP 2.5σ 양봉 (VWPaper). 버전 +4 하나 (12/12~, 12/11 하루 실전이던 설정. +3 은 12/09~12/11 후 뺌)
-  🚀 급등 +3 (B 급등 가는 차트) = 뉴욕 10:00 봉 시작 직후 감시 종목 09:30~09:59 모양 5개 체크 만점이면 가상 매수 +6/-6 (GoPaper, go_core)
+  🚀 급등 +3 (B 급등 가는 차트, 12/08~12/11) = 뉴욕 10:00 봉 시작 직후 감시 종목 09:30~09:59 모양 5개 체크 만점이면 가상 매수
+       (GoPaper, go_core). 12/12 사용자 '급등 바꿀꺼야' -> vw_config go.enabled false, 대신 ⚡ 실시간돌파매매
+  ⚡ 실시간돌파매매 +7 (12/12~, RTPaper, rt_core) = 15초마다 +10% 종목 검색 -> 당일 고가를 찍고 2분 이상 쉰 종목이 2초마다 토스
+       현재가로 고가를 넘으면 돌파 -> 8초 (실전 봇 신호→주문 딜레이) 뒤 토스 현재가로 가상 체결, 익절 +7 / 손절 -3,
+       5분 안에 +4.5% (5% 부근) 못 가면 청산. 거래마다 딜레이 초·% 기록 (자세한 건 rt_core.py)
 [기록] A: state/vw_state.json (열린 가상 포지션·오늘 신호, 재시작해도 이어감), state/vw_trades.jsonl (끝난 거래 + 신호 특징),
        state/vw_signals.jsonl (모든 신호 특징·버전별 결정) / B: state/go_state.json, go_trades.jsonl, go_signals.jsonl
+       / ⚡: state/rt_state.json, rt_trades.jsonl, rt_signals.jsonl
        logs/vw_live_YYYYMMDD.log (둘 다)
 [실행] python vw_live.py          실시간 (서비스)
        python vw_live.py --check  최근 장으로 검색·판단 한 번 (알림·기록 없음)
@@ -34,6 +39,7 @@ import pandas as pd
 
 import fl_core as FC
 import go_core as GC
+import rt_core as RC
 import vw_core as VC
 from bf_research import WHY_KO, Research
 from fl_core import KST_S, clk, day_windows, iso, money, now_et, round_near
@@ -46,6 +52,9 @@ SIGNALS_FILE = os.path.join(FC.STATE_DIR, "vw_signals.jsonl")
 GO_STATE_FILE = os.path.join(FC.STATE_DIR, "go_state.json")             # B 급등 가는 차트 (12/08 추가) - A 와 따로 기록
 GO_TRADES_FILE = os.path.join(FC.STATE_DIR, "go_trades.jsonl")
 GO_SIGNALS_FILE = os.path.join(FC.STATE_DIR, "go_signals.jsonl")
+RT_STATE_FILE = os.path.join(FC.STATE_DIR, "rt_state.json")             # ⚡ 실시간돌파매매 (12/12 추가, B 대신) - 따로 기록
+RT_TRADES_FILE = os.path.join(FC.STATE_DIR, "rt_trades.jsonl")
+RT_SIGNALS_FILE = os.path.join(FC.STATE_DIR, "rt_signals.jsonl")
 FEAT_KEYS = ("gap", "vwap", "sigma", "sigma_pct", "lower", "dist_sigma", "dollar_m", "bar_open", "bar_close")
 
 
@@ -284,6 +293,117 @@ class GoPaper(VWPaper):
         return [self.note] if self.note else []
 
 
+class RTPaper(VWPaper):
+    """⚡ 실시간돌파매매 (12/12~): 돌파·딜레이 체결은 VWLive.rt_hot, 청산 = 익절·손절 + 5분 규칙 (rt_core.early_exit).
+    계좌 규칙·누적·알림 모양은 A 와 같은 코드, 기록은 따로 (state/rt_*)"""
+
+    def __init__(self, cfg, log=print, dry=False, state_file=RT_STATE_FILE, trades_file=RT_TRADES_FILE,
+                 signals_file=RT_SIGNALS_FILE, sender=None):
+        r = cfg.get("rt") or {}
+        sub = dict(cfg, title=r.get("title") or RC.RT_DEFAULTS["title"], research=dict(cfg["research"], variants=r["variants"]))
+        super().__init__(sub, log, dry, state_file, trades_file, signals_file, sender)
+        self.R = RC.rt_cfg(cfg)
+        self.tick_sec = float(self.R["poll_sec"])
+        self.chased = 0                                                   # 오늘 '너무 뛰어서 추격 안 함' 수 (하루 요약용)
+
+    def start_day(self, d):
+        super().start_day(d)
+        self.chased = 0
+
+    def exit_text(self, v):
+        return f"+{v['tp_pct']:g}/-{v['sl_pct']:g} · {self.R['early_min']:g}분 안 +{self.R['early_need_pct']:g}%"
+
+    def reject(self, v, f):
+        return None
+
+    def feat(self, sig, now, n):
+        px = float(sig["px"])
+        E = px * (1 + FC.slip_pct(px, self.c) / 100)
+        f = dict(price=px, nth=n, et=f"{pd.Timestamp(now).tz_convert(FC.ET_S):%H:%M:%S}", bar=f"{pd.Timestamp(now).tz_convert(FC.ET_S):%H:%M}",
+                 level=round(float(sig["level"]), 6), t_hod=f"{pd.Timestamp(sig['t_hod']).tz_convert(FC.ET_S):%H:%M}",
+                 sig_px=round(float(sig["sig_px"]), 6), t_sig=iso(sig["t_sig"]),
+                 delay_s=round((pd.Timestamp(now) - pd.Timestamp(sig["t_sig"])).total_seconds(), 1),
+                 fill_pct=round((E / float(sig["sig_px"]) - 1) * 100, 3))
+        for k in ("age_s", "fill_age_s", "chg", "dollar_m"):
+            if sig.get(k) is not None:
+                f[k] = round(float(sig[k]), 3)
+        return f
+
+    def head(self, tk, px, src, n, f):
+        return [f"🧪 {self.title} · {tk} {money(px)} ({src}) · 오늘 {n}번째",
+                f"돌파 기준가 {money(f['level'])} (당일 고가 뉴욕 {f['t_hod']}) · 신호 {money(f['sig_px'])} → {f['delay_s']:.0f}초 뒤 "
+                f"{money(px)} (슬리피지 포함 {f['fill_pct']:+.2f}%) · 토스 시세 지연 신호 {f.get('age_s', '?')}초 / 체결 "
+                f"{f.get('fill_age_s', '?')}초 · 전일 대비 +{f.get('chg', 0):.0f}% · 거래대금 ${f.get('dollar_m', 0):.1f}M"]
+
+    def buy_text(self, tk, E, ps):
+        """🧪 제목 · 종목 매수 $체결가 / 익절 · 손절 · 5분 규칙 / 돌파 기준가 · 신호가 → 딜레이 뒤 체결가 (%)"""
+        p, R = ps[0], self.R
+        v = next(x for x in self.variants if x["id"] == p["v"])
+        f = p["feat"]
+        return "\n".join([f"🧪 {self.title} · {tk} 매수 {money(E)}",
+                          f"익절 {money(p['TP'])} (+{v['tp_pct']:g}%) · 손절 {money(p['SL'])} (-{v['sl_pct']:g}%) · "
+                          f"{R['early_min']:g}분 안에 +{R['early_need_pct']:g}% 못 가면 청산",
+                          f"돌파 {money(f['level'])} · 신호 {money(f['sig_px'])} → {f['delay_s']:.0f}초 뒤 체결 {money(E)} "
+                          f"({f['fill_pct']:+.1f}%)"])
+
+    def _exit_check(self, p, px, now, flat):
+        """정리 시각 -> 손절 (이미 더 아래면 그 가격) -> 익절 -> 5분 규칙. 최고가 (peak) 는 진입 뒤 현재가로 갱신"""
+        if flat:
+            return px, "flat"
+        p["peak"] = max(p.get("peak", p["E"]), px)
+        if px <= p["SL"]:
+            return min(px, p["SL"]), "sl"
+        if px >= p["TP"]:
+            return p["TP"], "tp"
+        if RC.early_exit(p, now, self.R):
+            return px, "time"
+        return None
+
+    def bar_check(self, now, bars_by_tk):
+        """끝난 1분봉 고가·저가로 익절·손절 (2초 사이에 닿은 것). 진입한 분의 봉은 진입 전 가격이 섞여 있어 안 봄 (그 분은 2초 현재가로).
+        5분 규칙용 최고가도 진입 뒤 봉 (5분 안에 끝난 봉) 고가로 갱신"""
+        slip = lambda x: x * (1 - FC.slip_pct(x, self.c) / 100)
+        done = []
+        for p in list(self.open):
+            bars = bars_by_tk.get(p["tk"])
+            if bars is None or not len(bars):
+                continue
+            t_in = pd.Timestamp(p["t_in"]).tz_convert(FC.ET_S)
+            t0, dead = t_in.floor("min"), t_in + pd.Timedelta(minutes=float(self.R["early_min"]))
+            for t, b in bars[bars.index > t0].iterrows():
+                X = None
+                if b["Open"] <= p["SL"]:
+                    X = (b["Open"], "sl")
+                elif b["Open"] >= p["TP"]:
+                    X = (b["Open"], "tp")
+                elif b["Low"] <= p["SL"]:
+                    X = (p["SL"], "sl")
+                elif b["High"] >= p["TP"]:
+                    X = (p["TP"], "tp")
+                if X:
+                    done.append(self.close(p, slip(X[0]), X[1], now))
+                    self.log(f"[{self.title}] {p['tk']} {WHY_KO[X[1]]} - 뉴욕 {t:%H:%M} 1분봉 (고 {money(b['High'])} 저 {money(b['Low'])})")
+                    break
+                if t + FC.MIN <= dead:
+                    p["peak"] = max(p.get("peak", p["E"]), float(b["High"]))
+        self._report(done, now)
+
+    def day_note(self):
+        """돌파·매수 수 + 체결 딜레이 평균 (초 · 신호가 대비 %)"""
+        if not self.signals and not self.chased:
+            return ["오늘 돌파 없음"]
+        tks = {s["tk"] for s in self.signals}
+        nb = sum(1 for s in self.signals if s.get("bought"))
+        line = f"돌파 {len(self.signals)}건 ({len(tks)}종목) · 매수 {nb}건" + (f" · 너무 뛰어 추격 안 함 {self.chased}건" if self.chased else "")
+        rows = [r for r in self.history() if r["day"] == self.day] + list(self.open)
+        fs = [r["feat"] for r in rows if (r.get("feat") or {}).get("delay_s") is not None]
+        out = [line]
+        if fs:
+            out.append(f"체결 딜레이 평균 {sum(f['delay_s'] for f in fs) / len(fs):.0f}초 · 신호가 대비 "
+                       f"{sum(f['fill_pct'] for f in fs) / len(fs):+.2f}% (슬리피지 포함)")
+        return out
+
+
 class VWLive:
     def __init__(self, cfg, check=False):
         self.c, self.P, self.check = cfg, cfg["pattern"], check
@@ -292,6 +412,9 @@ class VWLive:
         self.paper = VWPaper(cfg, self.log, dry=check)
         self.go = GoPaper(cfg, self.log, dry=check) if (cfg.get("go") or {}).get("enabled") else None
         self.go_done = False                                                # 오늘 10시 점검 끝났는지
+        self.rt = RTPaper(cfg, self.log, dry=check) if (cfg.get("rt") or {}).get("enabled") else None   # ⚡ (12/12~)
+        self.rt_watch, self.rt_arm, self.rt_pend, self.rt_fired = {}, {}, [], set()
+        self.rt_next_scan, self.rt_err_t = None, 0.0
         self.live = cfg["live"] if (cfg.get("live") or {}).get("enabled") else None   # 실전 A (12/11~)
         self.queue = QUEUE
         self.kmin = min([self.P["sigma_k"]] + [VC.sigma_of(v, self.P) for v in self.paper.variants]
@@ -388,7 +511,99 @@ class VWLive:
 
     # ───────── 1분봉 마감 ─────────
     def papers(self):
-        return [self.paper] + ([self.go] if self.go else [])
+        return [self.paper] + ([self.go] if self.go else []) + ([self.rt] if self.rt else [])
+
+    # ───────── ⚡ 실시간돌파매매 (12/12~) ─────────
+    def rt_scan(self, now, W):
+        """야후 '+10% 이상' 검색 (한 번, 0.3초) -> 감시 (rt_core.scan_filter)"""
+        pb = _pb()
+        yf = pb._yf()
+        R = self.rt.R
+        q = yf.EquityQuery("and", [yf.EquityQuery("gte", ["percentchange", R["chg_min_pct"]]),
+                                   yf.EquityQuery("is-in", ["exchange", *pb.EXCHANGES])])
+        quotes = yf.screen(q, sortField="percentchange", sortAsc=False, size=250).get("quotes", [])
+        got = RC.scan_filter(quotes, self.uni, W["open"].date(), R, pb.epoch_date)
+        new = [s for s in got if s not in self.rt_watch]
+        for s, x in got.items():
+            self.rt_watch[s] = x
+        if new:
+            self.log(f"[{self.rt.title}] 감시 추가 {len(new)}종목: " + ", ".join(f"{s} +{got[s]['chg']:.0f}%" for s in new[:15])
+                     + (" …" if len(new) > 15 else "") + f" | 감시 {len(self.rt_watch)}종목")
+        return new
+
+    def rt_arm_update(self, bars_by):
+        """1분봉 마감마다: 감시 종목 당일 고가가 2봉 이상 전이면 돌파 준비 (기준가), 아니면 해제"""
+        for tk in self.rt_watch:
+            lv = RC.arm_level(bars_by.get(tk), self.rt.R)
+            key = f"{tk}|{lv['t_hod']:%H:%M}" if lv else None
+            if lv and key not in self.rt_fired:
+                self.rt_arm[tk] = dict(lv, key=key)
+            else:
+                self.rt_arm.pop(tk, None)
+
+    def rt_quotes(self, tks):
+        """토스 여러 종목 현재가 한 번에 {종목: (가격, 시세 시각)}. 안 되면 빈 dict (1분에 한 번만 로그)"""
+        if not tks or not self.toss.available():
+            return {}
+        try:
+            return self.toss.prices(sorted(tks))
+        except Exception as e:
+            if time.time() - self.rt_err_t > 60:
+                self.rt_err_t = time.time()
+                self.log(f"[{self.rt.title}] 토스 현재가 실패: {type(e).__name__}: {e}")
+            return {}
+
+    def rt_hot(self, now, W):
+        """2초마다: 토스 현재가 (돌파 준비 · 체결 대기 · 가상 보유 종목 한 번에) -> 보유 청산 확인 -> 딜레이 지난 대기 체결 -> 새 돌파"""
+        rt, R = self.rt, self.rt.R
+        tks = set(self.rt_arm) | {x["tk"] for x in self.rt_pend} | {p["tk"] for p in rt.open}
+        if not tks:
+            return
+        q = self.rt_quotes(tks)
+        if not q:
+            return
+        now_s = pd.Timestamp(now).timestamp()
+        age = lambda tk: round(now_s - q[tk][1], 1) if q[tk][1] else None
+        if rt.open:
+            rt.tick(now, W, lambda ts, W: {tk: (q[tk][0], "토스") for tk in ts if tk in q}, force=True)
+        for x in [x for x in self.rt_pend if now >= x["due"]]:           # 딜레이 지남 -> 그때 토스 현재가로 가상 체결
+            if x["tk"] not in q:
+                continue
+            self.rt_pend.remove(x)
+            if now >= W["flat"]:
+                continue
+            sig = dict(x, px=q[x["tk"]][0], fill_age_s=age(x["tk"]))
+            rt.on_signal(sig, now, "토스")
+        if not (W["buy_start"] <= now <= W["buy_end"]):
+            return
+        for tk, a in list(self.rt_arm.items()):
+            if tk not in q:
+                continue
+            px = q[tk][0]
+            hit = RC.breakout(px, a["level"], R)
+            if not hit:
+                continue
+            self.rt_arm.pop(tk)
+            self.rt_fired.add(a["key"])
+            w = self.rt_watch.get(tk) or {}
+            chg = (px / w["pc"] - 1) * 100 if w.get("pc") else None
+            ag = age(tk)
+            if chg is not None and chg < R["chg_min_pct"]:
+                self.log(f"[{rt.title}] {tk} 기준가 {money(a['level'])} 돌파 {money(px)} - 전일 대비 +{chg:.1f}% (+{R['chg_min_pct']:g}% 이상만)")
+                continue
+            if ag is not None and ag > R["max_quote_age_sec"]:
+                self.log(f"[{rt.title}] {tk} 돌파 {money(px)} - 토스 시세가 {ag:.0f}초 전 것이라 안 삼")
+                continue
+            if hit == "chase":
+                rt.chased += 1
+                self.log(f"[{rt.title}] {tk} 기준가 {money(a['level'])} → {money(px)} ({(px / a['level'] - 1) * 100:+.1f}%) - "
+                         f"+{R['max_chase_pct']:g}% 넘게 뛰어 추격 안 함")
+                continue
+            due = now + pd.Timedelta(seconds=float(R["entry_delay_sec"]))
+            self.rt_pend.append(dict(tk=tk, key=a["key"], level=a["level"], t_hod=a["t_hod"], sig_px=px, t_sig=now, due=due,
+                                     age_s=ag, chg=chg, dollar_m=w.get("dollar_m")))
+            self.log(f"⚡ [{rt.title}] {tk} 돌파 {money(a['level'])} → {money(px)} (토스 시세 {ag}초 전) · "
+                     f"{R['entry_delay_sec']:g}초 뒤 그 가격으로 가상 체결")
 
     def go_time(self, W):
         return W["open"].normalize() + pd.Timedelta(minutes=VC._hm(self.go.G["check_et"]))
@@ -444,7 +659,8 @@ class VWLive:
     def minute(self, now, W):
         """감시 종목 + 가상 보유 종목 1분봉 -> 방금 끝난 봉 신호면 가상 매수, 보유 종목은 봉 고가·저가로 청산 확인"""
         held = {p["tk"] for x in self.papers() for p in x.open}
-        tks = sorted(set(self.cands if now <= W["buy_end"] + pd.Timedelta(minutes=2) else []) | held)
+        live_buy = now <= W["buy_end"] + pd.Timedelta(minutes=2)
+        tks = sorted(set(self.cands if live_buy else []) | set(self.rt_watch if (self.rt and live_buy) else []) | held)
         if not tks:
             self.go_step(now, W)
             return
@@ -479,6 +695,8 @@ class VWLive:
             self.seen[tk] = D["t"][-1]
         if late:
             self.log("지나간 봉 신호 (늦게 봐서 안 삼): " + ", ".join(f"{tk} {n}건" for tk, n in late.items()))
+        if self.rt:
+            self.rt_arm_update(bars_by)
         for x in self.papers():
             if x.open:
                 x.bar_check(now, bars_by)
@@ -519,6 +737,8 @@ class VWLive:
         self.fired |= self.paper.fired()
         if self.go and self.go.signals:                                     # 재시작: 오늘 10시 점검은 이미 함
             self.go_done = True
+        if self.rt:
+            self.rt_fired |= self.rt.fired()
         if now >= W["flat"]:
             self.log("오늘 장이 끝났습니다 - 종료")
             for x in self.papers():
@@ -537,7 +757,10 @@ class VWLive:
                  f"갭 +{P['gap_min_pct']:g}% · ${P['min_price']:g} 이상 · 거래대금 ${P['min_dollar_vol'] / 1e6:g}M · "
                  f"종가 <= VWAP - {P['sigma_k']:g}σ · 양봉 · 버전 {self.paper.describe()} | "
                  + (f"{self.go.title}: {clk(self.go_time(W))} 5개 체크 {self.go.G['score_min']}점 이상 · 버전 {self.go.describe()} | "
-                    if self.go else "") +
+                    if self.go else "")
+                 + (f"{self.rt.title}: {self.rt.R['scan_sec']:g}초마다 +{self.rt.R['chg_min_pct']:g}% 검색 · 당일 고가 "
+                    f"{self.rt.R['base_bars']}봉 쉬고 돌파 (토스 {self.rt.R['poll_sec']:g}초, 추격 +{self.rt.R['max_chase_pct']:g}%까지) · "
+                    f"{self.rt.R['entry_delay_sec']:g}초 딜레이 체결 · {self.rt.describe()} | " if self.rt else "") +
                  f"계좌 (전략마다 따로) 동시 {A['max_positions']} · "
                  f"종목당 {A['max_entries_per_ticker']}번 · -{A['day_stop_pct']:g}% · {A['loss_streak']}연패 {A['rest_min']}분 쉼 | "
                  + (f"현재가 토스 - {tq}" if self.toss.enabled else "현재가 야후 (토스 키 없음)"))
@@ -560,6 +783,11 @@ class VWLive:
                         traceback.print_exc()
                 break
             steps = []
+            if self.rt and now <= W["buy_end"] and (self.rt_next_scan is None or now >= self.rt_next_scan):
+                self.rt_next_scan = now + pd.Timedelta(seconds=float(self.rt.R["scan_sec"]))
+                steps.append((f"{self.rt.title} 검색", lambda: self.rt_scan(now, W)))
+            if self.rt:
+                steps.append((f"{self.rt.title} 현재가", lambda: self.rt_hot(now, W)))
             if now <= W["buy_end"] and (self.next_scan is None or now >= self.next_scan):
                 self.next_scan = now + pd.Timedelta(seconds=float(cfg.get("scan_sec", 120)))
                 steps.append(("검색", lambda: self.scan(now, W)))
@@ -568,7 +796,7 @@ class VWLive:
                 self.last_min = m
                 steps.append(("1분봉", lambda: self.minute(now, W)))
             for x in self.papers():
-                if x.open:
+                if x.open and x is not self.rt:                                 # ⚡ 는 rt_hot 에서 (2초, 여러 종목 한 번에)
                     steps.append((f"{x.title} 가상 청산 확인", lambda x=x: x.tick(now, W, self.quote)))
             for name, fn in steps:
                 try:
@@ -576,7 +804,8 @@ class VWLive:
                 except Exception as e:
                     self.log(f"{name} 오류 (다음 주기에 다시): {type(e).__name__}: {e}")
                     traceback.print_exc()
-            time.sleep(max(1.0, float(cfg.get("tick_sec", 4)) - (now_et() - now).total_seconds()))
+            loop = min(float(cfg.get("tick_sec", 4)), float(self.rt.R["poll_sec"]) if self.rt else 99.0)
+            time.sleep(max(0.5, loop - (now_et() - now).total_seconds()))
 
     def check_once(self):
         """최근 장(장 전이면 어제 장)으로 검색 -> 종목마다 그날 신호 (백테스트와 같은 판단). 알림·기록 없음"""

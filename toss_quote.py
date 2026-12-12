@@ -97,3 +97,42 @@ class TossQuote:
                     pass
                 raise RuntimeError(f"토스 현재가 HTTP {e.code} {code}".strip()) from None
         raise RuntimeError("토스 현재가: 토큰 재발급 후에도 401")
+
+    def prices(self, symbols):
+        """여러 종목 한 번에 {종목: (현재가, 시세 시각 epoch초 또는 None)} (같은 현재가 조회에 symbols=A,B,C - 12/12 서버에서
+        3종목 0.8초, 토스에 없는 종목은 결과에서 빠짐 확인). ⚡ 실시간돌파매매가 2초마다 씀. price() 는 그대로 (실전 bf_live)"""
+        symbols = [s for s in dict.fromkeys(symbols) if s]
+        if not symbols:
+            return {}
+        tok = None
+        for attempt in (0, 1):
+            tok = self._get_token(bad=tok if attempt else None)
+            req = urllib.request.Request(f"{BASE}/api/v1/prices?symbols={urllib.parse.quote(','.join(symbols), safe=',')}")
+            req.add_header("Authorization", f"Bearer {tok}")
+            try:
+                with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+                    out = {}
+                    for x in _json(r).get("result") or []:
+                        try:
+                            out[x["symbol"]] = (float(x["lastPrice"]), _epoch(x.get("timestamp")))
+                        except (KeyError, TypeError, ValueError):
+                            continue
+                    return out
+            except urllib.error.HTTPError as e:
+                if e.code == 401 and attempt == 0:
+                    continue
+                if e.code == 429:
+                    self.pause_until = time.time() + 30
+                raise RuntimeError(f"토스 현재가(여러 종목) HTTP {e.code}") from None
+        raise RuntimeError("토스 현재가(여러 종목): 토큰 재발급 후에도 401")
+
+
+def _epoch(s):
+    """토스 시세 시각 '2026-12-12T09:59:50.000+09:00' -> epoch 초 (없거나 이상하면 None)"""
+    if not s:
+        return None
+    try:
+        from datetime import datetime
+        return datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
