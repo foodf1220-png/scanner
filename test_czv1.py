@@ -207,7 +207,8 @@ class RealConfig(unittest.TestCase):
         self.assertEqual((P["surge_min_pct"], P["retrace_pct"], P["bar_min"], P["vol_mult"], P["time_ratio_min"], P["exit"],
                           P["arm_pct"], P["sl_buffer_pct"], P["max_risk_pct"], P["max_entries_per_ticker"]),
                          (30.0, 50.0, 3, 1.2, 1.0, "red1", 10.0, 1.0, 10.0, 1))
-        self.assertEqual([(v["id"], v["pa"]) for v in c["variants"]], [("기본", "stop"), ("매수세", "buy")])
+        self.assertEqual([(v["id"], v["pa"], v.get("arm_within_min")) for v in c["variants"]],      # 12/12 밤 3시간 버전 2개 추가
+                         [("기본", "stop", None), ("매수세", "buy", None), ("기본180", "stop", 180), ("매수세180", "buy", 180)])
         self.assertEqual(P["min_price"], 0.0)                                      # 12/12 밤 '1$ 이상 말고 전체 금액대로'
 
     def test_memory_from_quotes(self):
@@ -318,7 +319,7 @@ class Flow(unittest.TestCase):
 
     def test_signal_buys_both_versions_one_message(self):
         ps = self.buy()
-        self.assertEqual([p["v"] for p in ps], ["기본", "매수세"])
+        self.assertEqual([p["v"] for p in ps], ["기본", "매수세", "기본180", "매수세180"])
         p = ps[0]
         E = 2.28 * 1.002                                                             # 슬리피지 0.2% ($1~5)
         self.assertAlmostEqual(p["E"], E)
@@ -327,11 +328,13 @@ class Flow(unittest.TestCase):
         self.assertEqual((f["bar"], f["L"], f["M"], f["tL"], f["Ta"], f["volx"], f["close_pos"]),
                          ("10:12", 2.2, 2.3, "12/01 10:57", 348.0, 2.0, 0.92))
         m = FC.money
-        self.assertEqual(self.sent[-1], f"🧪 🎯 C자리 +10 · ABC 매수 {m(E)} (기본·매수세)\n"
+        self.assertEqual((ps[2]["arm_by"], ps[2]["need"], ps[2]["reached"], "arm_by" in ps[0]), (FC.iso(at(T, "13:15", 7)), p["TP"], False, False))
+        self.assertEqual(self.sent[-1], f"🧪 🎯 C자리 +10 · ABC 매수 {m(E)} (기본·매수세·기본 3시간·매수세 3시간)\n"
                                         f"손절 $2.18 ({(2.18 / E - 1) * 100:+.1f}%, 지지 $2.20 아래) · +10% {m(p['TP'])} 닿은 뒤 3분봉 첫 음봉에 청산\n"
-                                        f"어제 $1.60→$3.00 급등 (31분) · 반값 $2.30 · 매집 348분 (11.2배) · 거래량 2.0배")
+                                        f"어제 $1.60→$3.00 급등 (31분) · 반값 $2.30 · 매집 348분 (11.2배) · 거래량 2.0배\n"
+                                        f"3시간 버전: 뉴욕 13:15 까지 +10% 못 가면 정리")
         (row,) = self.rows("sg.jsonl")
-        self.assertEqual((row["tk"], row["decide"]), ("ABC", {"기본": "매수", "매수세": "매수"}))
+        self.assertEqual((row["tk"], row["decide"]), ("ABC", {"기본": "매수", "매수세": "매수", "기본180": "매수", "매수세180": "매수"}))
 
     def test_one_entry_per_ticker(self):
         self.buy()
@@ -341,45 +344,45 @@ class Flow(unittest.TestCase):
     def test_arm_then_first_red_bar_exits(self):
         self.buy()
         self.cz.bar_check(at(T, "10:18", 6), {"ABC": TT[TT.index < at(T, "10:18")]})   # 10:17 1분봉 고가 2.53 >= +10%
-        self.assertEqual([p["armed"] for p in self.cz.open], [True, True])
+        self.assertEqual([(p["armed"], p.get("reached")) for p in self.cz.open], [(True, None)] * 2 + [(True, True)] * 2)
         self.assertEqual(self.cz.open[0]["t_arm"], FC.iso(at(T, "10:17")))
         self.px["ABC"] = 2.54
         self.step("10:18")                                                         # 10:15 봉 양봉 -> 보유
         self.step("10:21")                                                         # 10:18 봉 양봉 -> 보유
-        self.assertEqual(len(self.cz.open), 2)
+        self.assertEqual(len(self.cz.open), 4)
         self.px["ABC"] = 2.45
         self.step("10:24")                                                         # 10:21 봉 음봉 -> 지금 가격으로 청산
         self.assertEqual(self.cz.open, [])
         rs = self.rows()
-        self.assertEqual([(r["v"], r["why"], r["X"]) for r in rs], [("기본", "tp", round(2.45 * 0.998, 6)), ("매수세", "tp", round(2.45 * 0.998, 6))])
+        self.assertEqual([(r["v"], r["why"], r["X"]) for r in rs], [(v, "tp", round(2.45 * 0.998, 6)) for v in ["기본", "매수세", "기본180", "매수세180"]])
         self.assertTrue(self.sent[-1].startswith(f"🧪 🎯 C자리 +10 · ABC 익절 🟢 {rs[0]['ret']:+.1f}% (기본)"))
 
     def test_red_bar_before_plus10_holds(self):
         self.buy()
         self.px["ABC"] = 2.45
         self.step("10:24")                                                         # 음봉이어도 +10% 전이면 기다림
-        self.assertEqual(len(self.cz.open), 2)
+        self.assertEqual(len(self.cz.open), 4)
 
     def test_tick_arms_and_stops(self):
         self.buy()
         p = self.cz.open[0]
         self.cz.tick(at(T, "10:16"), WT, lambda tks, W: {"ABC": (p["TP"], "토스")}, force=True)
-        self.assertEqual(([x["armed"] for x in self.cz.open], self.rows()), ([True, True], []))   # 닿기만 하고 청산 안 함
+        self.assertEqual(([x["armed"] for x in self.cz.open], self.rows()), ([True] * 4, []))   # 닿기만 하고 청산 안 함
         self.cz.tick(at(T, "10:30"), WT, lambda tks, W: {"ABC": (2.17, "토스")}, force=True)
-        self.assertEqual([r["why"] for r in self.rows()], ["sl", "sl"])          # 손절은 +10% 닿은 뒤에도 그대로
+        self.assertEqual([r["why"] for r in self.rows()], ["sl"] * 4)          # 손절은 +10% 닿은 뒤에도 그대로
 
     def test_stop_by_1m_low(self):
         self.buy()
         b = m1(T, "10:15", [(2.28, 2.30, 2.20, 2.25, 1e4), (2.25, 2.26, 2.15, 2.16, 1e4)])
         self.cz.bar_check(at(T, "10:17", 6), {"ABC": b.iloc[:1]})                  # 진입한 분 봉은 안 봄
-        self.assertEqual(len(self.cz.open), 2)
+        self.assertEqual(len(self.cz.open), 4)
         self.cz.bar_check(at(T, "10:17", 6), {"ABC": b})
-        self.assertEqual([(r["why"], r["X"]) for r in self.rows()], [("sl", round(2.18 * 0.998, 6))] * 2)
+        self.assertEqual([(r["why"], r["X"]) for r in self.rows()], [("sl", round(2.18 * 0.998, 6))] * 4)
 
     def test_day_end(self):
         self.buy()
         self.cz.day_end(WT["flat"], WT, lambda tks, W: {"ABC": (2.30, "토스")})
-        self.assertEqual([r["why"] for r in self.rows()], ["flat", "flat"])
+        self.assertEqual([r["why"] for r in self.rows()], ["flat"] * 4)
         self.assertEqual(self.sent[-1].split("\n")[:4],
                          ["🧪 🎯 C자리 +10 · 12/02 결과", "어제 +30% 급등 기억 1종목 (ABC)", "C자리 신호 1건 · 매수 1건", "[기본]"])
 
@@ -387,6 +390,31 @@ class Flow(unittest.TestCase):
         self.prep()
         self.cz.day_end(WT["flat"], WT, lambda tks, W: {})
         self.assertEqual(self.sent[-1].split("\n")[:3], ["🧪 🎯 C자리 +10 · 12/02 결과", "어제 +30% 급등 기억 1종목 (ABC)", "오늘 C자리 신호 없음"])
+
+    def test_three_hour_version_exits_if_never_plus10(self):
+        """3시간 버전만: 진입 (10:15:07) 뒤 3시간 동안 +10% 에 한 번도 못 닿으면 13:15:07 현재가로 정리, 기본 버전은 계속 보유"""
+        self.buy()
+        q = lambda px: (lambda tks, W: {"ABC": (px, "토스")})
+        self.cz.tick(at(T, "13:15", 6), WT, q(2.40), force=True)
+        self.assertEqual(len(self.cz.open), 4)
+        self.cz.tick(at(T, "13:15", 7), WT, q(2.40), force=True)
+        self.assertEqual([p["v"] for p in self.cz.open], ["기본", "매수세"])
+        self.assertEqual([(r["v"], r["why"], r["X"]) for r in self.rows()], [(v, "time", round(2.40 * 0.998, 6)) for v in ("기본180", "매수세180")])
+        self.assertTrue(self.sent[-1].startswith(f"🧪 🎯 C자리 +10 · ABC 시간 청산 🟢 {self.rows()[0]['ret']:+.1f}% (기본 3시간)"))
+
+    def test_three_hour_version_keeps_after_plus10(self):
+        self.buy()
+        self.cz.bar_check(at(T, "10:18", 6), {"ABC": TT[TT.index < at(T, "10:18")]})   # 10:17 에 +10% 닿음
+        self.cz.tick(at(T, "13:30"), WT, lambda tks, W: {"ABC": (2.40, "토스")}, force=True)
+        self.assertEqual((len(self.cz.open), self.rows()), (4, []))               # 닿았으면 시간 정리 없음 (기본과 같이 음봉 청산 대기)
+
+    def test_three_hour_version_by_1m_bar(self):
+        """현재가 확인이 끊겼어도 1분봉으로: 마감 시각 (13:15:07) 뒤 첫 봉 (13:16) 시가"""
+        self.buy()
+        b = m1(T, "13:14", [(2.30, 2.32, 2.28, 2.31, 1e4)] * 2 + [(2.33, 2.35, 2.30, 2.34, 1e4)])
+        self.cz.bar_check(at(T, "13:17", 6), {"ABC": b})
+        self.assertEqual([(r["v"], r["why"], r["X"]) for r in self.rows()], [(v, "time", round(2.33 * 0.998, 6)) for v in ("기본180", "매수세180")])
+        self.assertEqual(len(self.cz.open), 2)
 
     def test_papers_include_cz(self):
         self.assertIn(self.cz, self.L.papers())

@@ -498,10 +498,15 @@ class CZPaper(VWPaper):
     def pv(self, v):
         return dict(self.P, pa=v.get("pa", self.P["pa"]))
 
+    def need_pct(self, v):
+        return float(v.get("arm_within_pct") or self.P["arm_pct"])
+
     def exit_text(self, v):
         P = self.P
+        lim = float(v.get("arm_within_min") or 0)
         return (f"{'매수세 (봉 위쪽 마감)' if v.get('pa') == 'buy' else '양봉·직전 종가 이상'} · 거래량 {P['vol_mult']:g}배 · "
-                f"매집 {P['time_ratio_min']:g}배 · +{P['arm_pct']:g}% 뒤 3분봉 첫 음봉 · 손절 지지 -{P['sl_buffer_pct']:g}% (최대 -{P['max_risk_pct']:g}%)")
+                f"매집 {P['time_ratio_min']:g}배 · +{P['arm_pct']:g}% 뒤 3분봉 첫 음봉 · 손절 지지 -{P['sl_buffer_pct']:g}% (최대 -{P['max_risk_pct']:g}%)"
+                + (f" · {lim / 60:g}시간 안에 +{self.need_pct(v):g}% 못 가면 정리" if lim else ""))
 
     def describe(self):
         return ", ".join(f"{v['name']} {self.exit_text(v)}" for v in self.variants)
@@ -585,14 +590,19 @@ class CZPaper(VWPaper):
         f = dict(hits[0][1], price=px, nth=n, et=f"{pd.Timestamp(now).tz_convert(FC.ET_S):%H:%M:%S}")
         SL = round_near(CV.stop_of(E, f["L"], self.P))
         arm = round_near(E * (1 + self.P["arm_pct"] / 100))
-        bought, decide = [], {}
+        bought, decide, lims = [], {}, set()
         for v, _ in hits:
             why = self.block(v, tk, now)
             if why:
                 decide[v["id"]] = why
                 continue
+            lim = float(v.get("arm_within_min") or 0)                       # 12/12 밤: N분 안에 +10% 못 가면 정리 (버전 비교)
+            extra = dict(arm_by=iso(pd.Timestamp(now) + pd.Timedelta(minutes=lim)), reached=False,
+                         need=round_near(E * (1 + self.need_pct(v) / 100))) if lim else {}
+            if lim:
+                lims.add((lim, self.need_pct(v)))
             self.open.append(dict(v=v["id"], name=v["name"], tk=tk, t_in=iso(now), px=px, E=E, TP=arm, SL=SL, nth=n, hold=0.0,
-                                  live=False, src=src, feat=f, armed=False))
+                                  live=False, src=src, feat=f, armed=False, **extra))
             decide[v["id"]] = "매수"
             bought.append(v)
         self.signals.append(dict(tk=tk, t=iso(now), px=px, key=f"{tk}|{f['bar']}", bought=bool(bought)))
@@ -607,13 +617,27 @@ class CZPaper(VWPaper):
                   f"손절 {money(SL)} ({(SL / E - 1) * 100:+.1f}%, 지지 {money(f['L'])} 아래) · +{self.P['arm_pct']:g}% "
                   f"{money(arm)} 닿은 뒤 3분봉 첫 음봉에 청산\n"
                   f"어제 {money(f['S'])}→{money(f['H'])} 급등 ({f['Ts']:.0f}분) · 반값 {money(f['M'])} · "
-                  f"매집 {f['Ta']:.0f}분 ({f['ratio']:.1f}배) · 거래량 {f['volx']:.1f}배")
+                  f"매집 {f['Ta']:.0f}분 ({f['ratio']:.1f}배) · 거래량 {f['volx']:.1f}배"
+                  + "".join(f"\n{lim / 60:g}시간 버전: 뉴욕 {pd.Timestamp(now).tz_convert(FC.ET_S) + pd.Timedelta(minutes=lim):%H:%M} 까지 "
+                            f"+{pct:g}% 못 가면 정리" for lim, pct in sorted(lims)))
 
     # ───────── 청산 ─────────
+    def time_due(self, p, t):
+        """N분 버전: 마감 시각 지났는데 +10% 에 한 번도 못 닿았나 (백테스트 exit_sim 과 같은 순서: 시간 -> 손절 -> 닿음)"""
+        return bool(p.get("arm_by")) and not p.get("reached") and pd.Timestamp(t) >= pd.Timestamp(p["arm_by"])
+
+    def reach(self, p, px):
+        if p.get("arm_by") and not p.get("reached") and px >= p["need"]:
+            p["reached"] = True
+            self.save()
+
     def _exit_check(self, p, px, now, flat):
-        """정리 시각 -> 손절 (지지 붕괴) -> +10% 닿으면 '익절 감시' 시작 (청산은 3분봉 마감 때 bar_exit)"""
+        """정리 시각 -> (N분 버전) 시간 정리 -> 손절 (지지 붕괴) -> +10% 닿으면 '익절 감시' 시작 (청산은 3분봉 마감 때 bar_exit)"""
         if flat:
             return px, "flat"
+        self.reach(p, px)
+        if self.time_due(p, now):
+            return px, "time"
         if px <= p["SL"]:
             return min(px, p["SL"]), "sl"
         if not p.get("armed") and px >= p["TP"]:
@@ -635,11 +659,16 @@ class CZPaper(VWPaper):
                 continue
             t0 = pd.Timestamp(p["t_in"]).tz_convert(FC.ET_S).floor("min")
             for t, b in bars[bars.index > t0].iterrows():
+                if self.time_due(p, t):                                     # 현재가 확인이 끊겼던 경우: 마감 시각 뒤 첫 봉 시가
+                    done.append(self.close(p, slip(float(b["Open"])), "time", now))
+                    self.log(f"[{self.title}] {p['tk']} {p['name']} 시간 정리 - 뉴욕 {t:%H:%M} 1분봉 시가 {money(b['Open'])}")
+                    break
                 if b["Low"] <= p["SL"]:
                     X = min(float(b["Open"]), p["SL"])
                     done.append(self.close(p, slip(X), "sl", now))
                     self.log(f"[{self.title}] {p['tk']} 손절 - 뉴욕 {t:%H:%M} 1분봉 저가 {money(b['Low'])}")
                     break
+                self.reach(p, float(b["High"]))
                 if not p.get("armed") and b["High"] >= p["TP"]:
                     self.arm(p, t, float(b["High"]))
         self._report(done, now)
