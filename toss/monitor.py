@@ -190,7 +190,7 @@ def levels_for(pos, E):
     p = cz_plan(pos)
     if not p:
         return exit_levels(E, pos.get("signal_low"))
-    SL = round_near(max(float(p["L"]) * (1 - float(p.get("sl_buffer_pct", 1)) / 100), E * (1 - float(p.get("max_risk_pct", 10)) / 100)))
+    SL = round_near(max(float(p["L"]) * (1 - float(p.get("sl_buffer_pct", 3)) / 100), E * (1 - float(p.get("max_risk_pct", 10)) / 100)))
     return (SL, None) if SL < E else None
 
 

@@ -206,7 +206,7 @@ class RealConfig(unittest.TestCase):
         self.assertEqual((c["enabled"], c["title"]), (True, "🎯 C자리 +10"))
         self.assertEqual((P["surge_min_pct"], P["retrace_pct"], P["bar_min"], P["vol_mult"], P["time_ratio_min"], P["exit"],
                           P["arm_pct"], P["sl_buffer_pct"], P["max_risk_pct"], P["max_entries_per_ticker"]),
-                         (30.0, 50.0, 3, 1.2, 1.0, "red1", 10.0, 1.0, 10.0, 1))
+                         (30.0, 50.0, 3, 1.2, 1.0, "red1", 10.0, 3.0, 10.0, 1))   # 12/12 밤 손절 지지 -1 -> -3%
         self.assertEqual([(v["id"], v["pa"], v.get("arm_within_min")) for v in c["variants"]],      # 12/12 밤 3시간 버전 2개 추가
                          [("기본", "stop", None), ("매수세", "buy", None), ("기본180", "stop", 180), ("매수세180", "buy", 180)])
         self.assertEqual(P["min_price"], 1.0)                                      # 12/12 밤 전체 가격 -> '1달러 이상으로 바꿔줘'
@@ -325,14 +325,14 @@ class Flow(unittest.TestCase):
         p = ps[0]
         E = 2.28 * 1.002                                                             # 슬리피지 0.2% ($1~5)
         self.assertAlmostEqual(p["E"], E)
-        self.assertEqual((p["SL"], p["TP"], p["armed"], p["t_in"]), (2.18, FC.round_near(E * 1.1), False, FC.iso(at(T, "10:15") + pd.Timedelta(seconds=7))))
+        self.assertEqual((p["SL"], p["TP"], p["armed"], p["t_in"]), (2.13, FC.round_near(E * 1.1), False, FC.iso(at(T, "10:15") + pd.Timedelta(seconds=7))))
         f = p["feat"]
         self.assertEqual((f["bar"], f["L"], f["M"], f["tL"], f["Ta"], f["volx"], f["close_pos"]),
                          ("10:12", 2.2, 2.3, "12/01 10:57", 348.0, 2.0, 0.92))
         m = FC.money
         self.assertEqual((ps[2]["arm_by"], ps[2]["need"], ps[2]["reached"], "arm_by" in ps[0]), (FC.iso(at(T, "13:15", 7)), p["TP"], False, False))
         self.assertEqual(self.sent[-1], f"🧪 🎯 C자리 +10 · ABC 매수 {m(E)} (기본·매수세·기본 3시간·매수세 3시간)\n"
-                                        f"손절 $2.18 ({(2.18 / E - 1) * 100:+.1f}%, 지지 $2.20 아래) · +10% {m(p['TP'])} 닿은 뒤 3분봉 첫 음봉에 청산\n"
+                                        f"손절 $2.13 ({(2.13 / E - 1) * 100:+.1f}%, 지지 $2.20 아래) · +10% {m(p['TP'])} 닿은 뒤 3분봉 첫 음봉에 청산\n"
                                         f"어제 $1.60→$3.00 급등 (31분) · 반값 $2.30 · 매집 348분 (11.2배) · 거래량 2.0배\n"
                                         f"3시간 버전: 뉴욕 13:15 까지 +10% 못 가면 정리")
         (row,) = self.rows("sg.jsonl")
@@ -370,16 +370,16 @@ class Flow(unittest.TestCase):
         p = self.cz.open[0]
         self.cz.tick(at(T, "10:16"), WT, lambda tks, W: {"ABC": (p["TP"], "토스")}, force=True)
         self.assertEqual(([x["armed"] for x in self.cz.open], self.rows()), ([True] * 4, []))   # 닿기만 하고 청산 안 함
-        self.cz.tick(at(T, "10:30"), WT, lambda tks, W: {"ABC": (2.17, "토스")}, force=True)
+        self.cz.tick(at(T, "10:30"), WT, lambda tks, W: {"ABC": (2.12, "토스")}, force=True)
         self.assertEqual([r["why"] for r in self.rows()], ["sl"] * 4)          # 손절은 +10% 닿은 뒤에도 그대로
 
     def test_stop_by_1m_low(self):
         self.buy()
-        b = m1(T, "10:15", [(2.28, 2.30, 2.20, 2.25, 1e4), (2.25, 2.26, 2.15, 2.16, 1e4)])
+        b = m1(T, "10:15", [(2.28, 2.30, 2.20, 2.25, 1e4), (2.25, 2.26, 2.10, 2.11, 1e4)])
         self.cz.bar_check(at(T, "10:17", 6), {"ABC": b.iloc[:1]})                  # 진입한 분 봉은 안 봄
         self.assertEqual(len(self.cz.open), 4)
         self.cz.bar_check(at(T, "10:17", 6), {"ABC": b})
-        self.assertEqual([(r["why"], r["X"]) for r in self.rows()], [("sl", round(2.18 * 0.998, 6))] * 4)
+        self.assertEqual([(r["why"], r["X"]) for r in self.rows()], [("sl", round(2.13 * 0.998, 6))] * 4)
 
     def test_day_end(self):
         self.buy()
@@ -450,8 +450,8 @@ class LiveCZ(unittest.TestCase):
         self.go()
         (r,) = self.q()
         self.assertEqual((r["strategy"], r["tk"], r["px"], r["L"], r["SL"], r["variant"], r["bar"], r["block"]),
-                         ("CZ", "ABC", 2.28, 2.2, 2.18, "기본180", "10:12", None))      # 손절 max(2.2 -1%, 2.28 -10%)
-        self.assertEqual(r["plan"], dict(kind="cz", L=2.2, sl_buffer_pct=1.0, max_risk_pct=10.0, arm_pct=10.0, arm_within_min=180.0,
+                         ("CZ", "ABC", 2.28, 2.2, 2.13, "기본180", "10:12", None))      # 손절 max(2.2 -3%, 2.28 -10%)
+        self.assertEqual(r["plan"], dict(kind="cz", L=2.2, sl_buffer_pct=3.0, max_risk_pct=10.0, arm_pct=10.0, arm_within_min=180.0,
                                          need_pct=10.0, bar_min=3))
         lv = self.live()
         self.assertEqual(lv["day"], T)

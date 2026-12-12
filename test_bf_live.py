@@ -81,7 +81,7 @@ class CloseEntry(Harness, unittest.TestCase):
         self.assertEqual(CFG["max_chase_pct"], 0.5)                                    # touch 로 바꿀 때 값
         self.assertIs(CFG["live_orders"], True)                                        # 다시 실전 (bot.env ACCEPT_STRATEGY=BF)
         self.assertEqual((CFG["position_pct"], CFG["max_positions"], CFG["max_total_pct"], CFG["min_cash_pct"],
-                          CFG["account_stop_pct"]), (70.0, 2, 100.0, 0.0, 4.0))          # 70/30, 하루 -4% 정지
+                          CFG["account_stop_pct"]), (25.0, 4, 100.0, 0.0, 5.0))          # 12/12 밤 C자리와 같이: 25% x 4, 하루 -5% 정지
         self.assertEqual((CFG["pb_min_bars"], CFG["pb_max_bars"]), (1, 5))
         self.assertEqual(FC.clk(W["buy_start"]), "09:30ET(23:30KST)")                # 한국 22:30 = 겨울엔 개장 전 -> 개장부터
         self.assertEqual(FC.clk(W["buy_end"]), "15:00ET(05:00KST)")                  # 12/09 사용자: 22:30~05:00

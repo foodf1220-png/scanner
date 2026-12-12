@@ -55,6 +55,7 @@ SIGNAL_QUEUE   = os.environ.get("FL_SIGNAL_QUEUE", "/home/ubuntu/scanner/state/f
 ACCEPT         = {x.strip() for x in os.environ.get("ACCEPT_STRATEGY", "BF").split(",") if x.strip()}   # 실전으로 받을 전략
 STRATEGY_NAME  = {"BF": "🚩 깃발", "FL": "FL", "VW": "😊 반등", "CZ": "🎯 C자리"}    # 이름 뒤 익절 % 는 strat_name
 CZ_ARM_PCT     = os.environ.get("CZ_ARM_PCT", "10")                 # C자리: +10% 닿은 뒤 3분봉 첫 음봉 (vw_live 가 판단)
+CZ_SL_BUFFER_PCT = os.environ.get("CZ_SL_BUFFER_PCT", "3")          # C자리 손절 = 지지 -3% (12/12 밤 -1 -> -3, 알림 문구용. 실제 값은 신호 plan)
 CZ_EXIT_MAX_AGE_SEC = 1800        # C자리 청산 요청은 30분 지난 것까지 처리 (봇 재시작 때 밀린 요청)
 MONITOR_LOG    = os.environ.get("MONITOR_LOG", "/home/ubuntu/monitor.log")
 
@@ -250,7 +251,7 @@ def strategy_line():
         ex = f" · 익절 +{tp}% / 손절 -{sl}%" if os.environ.get("EXIT_MODE", "fl").lower() == "pct" and tp and sl else ""
         parts.append(f"{names}{ex}" + (f" · 최대 {hold:g}분" if hold else ""))
     if "CZ" in ACCEPT:
-        parts.append(f"{strat_name('CZ')} · 손절 지지 -1% (최대 -10%) · +{float(CZ_ARM_PCT):g}% 뒤 3분봉 첫 음봉 · "
+        parts.append(f"{strat_name('CZ')} · 손절 지지 -{float(CZ_SL_BUFFER_PCT):g}% (최대 -10%) · +{float(CZ_ARM_PCT):g}% 뒤 3분봉 첫 음봉 · "
                      f"3시간 안에 못 가면 정리")
     return "\n".join("실전 " + p for p in parts)
 
@@ -261,7 +262,7 @@ def signal_text(s):
     lines = [f"{strat} · <b>{html.escape(s['tk'])}</b> {money(s['px'])} · {ts(s['t_detect']).astimezone(KST):%H:%M}"]
     if s.get("strategy") == "CZ":                            # 🎯 C자리 (vw_live.py, 12/12 밤~)
         lines.append(f"어제 +{s.get('chg_d') or 0:.0f}% 급등 반값 {money(s['M'])} 아래 매집 · 거래량 {s.get('volx') or 0:.1f}배 · "
-                     f"손절 약 {money(s['SL'])} (지지 {money(s['L'])} -1%)")
+                     f"손절 약 {money(s['SL'])} (지지 {money(s['L'])} -{float((s.get('plan') or {}).get('sl_buffer_pct', CZ_SL_BUFFER_PCT)):g}%)")
     elif s.get("dist_sigma") is not None:                    # 😊 반등 (vw_live.py A)
         lines.append(f"VWAP 아래 {s['dist_sigma']:.1f}σ 반등 · 갭 +{s.get('gap') or 0:.0f}%")
     elif s.get("trigger"):                                   # 🚩 깃발 = Bull Flag (bf_live.py)

@@ -306,8 +306,9 @@ class BotText(unittest.TestCase):
 
 
 CZ_ENV = dict(EXIT_MODE="pct", TP_PCT="5", SL_PCT="5", MAX_HOLD_MIN="0", FEE_PCT="0", BE_TRIGGER_PCT="1000",
-              ACCEPT_STRATEGY="BF,CZ", MAX_POSITIONS="5", POSITION_PCT="20", CASH_RESERVE_PCT="0", FORCE_EXIT_KST="05:30")   # 12/12 밤 실전 두 가지
-CZ_PLAN = dict(kind="cz", L=2.2, sl_buffer_pct=1.0, max_risk_pct=10.0, arm_pct=10.0, arm_within_min=180.0, need_pct=10.0, bar_min=3)
+              ACCEPT_STRATEGY="BF,CZ", MAX_POSITIONS="4", POSITION_PCT="25", CASH_RESERVE_PCT="0", FORCE_EXIT_KST="05:30",
+              ACCOUNT_STOP_PCT="5")   # 12/12 밤 실전 두 가지 (20% x 5 -> 25% x 4, 계좌 -4 -> -5%)
+CZ_PLAN = dict(kind="cz", L=2.2, sl_buffer_pct=3.0, max_risk_pct=10.0, arm_pct=10.0, arm_within_min=180.0, need_pct=10.0, bar_min=3)
 
 
 class CZToss(Held):
@@ -377,20 +378,21 @@ class CZLive(unittest.TestCase):
 
     def test_names(self):
         self.assertEqual(self.B.strat_name("CZ"), "🎯 C자리 +10")
-        self.assertEqual(self.B.strategy_line(), "실전 🚩 깃발 +5 · 익절 +5% / 손절 -5%\n실전 🎯 C자리 +10 · 손절 지지 -1% (최대 -10%) · "
+        self.assertEqual(self.B.strategy_line(), "실전 🚩 깃발 +5 · 익절 +5% / 손절 -5%\n실전 🎯 C자리 +10 · 손절 지지 -3% (최대 -10%) · "
                                                  "+10% 뒤 3분봉 첫 음봉 · 3시간 안에 못 가면 정리")
         s = self.sig()
-        self.assertEqual(self.B.signal_text(s).split("\n")[1], "어제 +41% 급등 반값 $2.50 아래 매집 · 거래량 2.0배 · 손절 약 $2.21 (지지 $2.20 -1%)")
+        self.assertEqual(self.B.signal_text(s).split("\n")[1], "어제 +41% 급등 반값 $2.50 아래 매집 · 거래량 2.0배 · 손절 약 $2.21 (지지 $2.20 -3%)")
+        self.assertEqual(self.M.exit_label("acct"), "계좌 -5% 청산")
 
-    def test_auto_approve_20pct_and_plan(self):
+    def test_auto_approve_25pct_and_plan(self):
         urllib.request.urlopen = FakeToss(5000.0, 2.45).urlopen
         store.save_positions({"AAA": {"status": "OPEN", "budget": 1000, "source": "BF"}})
         st = {"signals": {"1": self.sig()}}
         self.B.auto_approve(st, "1", 99)
         p = store.load_positions()["CODX"]
-        self.assertEqual((p["status"], p["source"], p["plan"], p["budget"]), ("APPROVED", "CZ", CZ_PLAN, round(6000 * 0.2, 2)))
-        self.assertIn("(계좌 20%)", self.edits[-1][0])
-        self.assertIn("2/5종목", self.edits[-1][0])
+        self.assertEqual((p["status"], p["source"], p["plan"], p["budget"]), ("APPROVED", "CZ", CZ_PLAN, round(6000 * 0.25, 2)))
+        self.assertIn("(계좌 25%)", self.edits[-1][0])
+        self.assertIn("2/4종목", self.edits[-1][0])
 
     def test_cz_exit_marks_close_and_runs_monitor(self):
         store.save_positions({"CODX": {"status": "OPEN", "source": "CZ", "plan": CZ_PLAN}})
@@ -425,9 +427,9 @@ class CZLive(unittest.TestCase):
     def test_levels_from_actual_fill(self):
         M = self.M
         pos = {"plan": CZ_PLAN}
-        self.assertEqual(M.levels_for(pos, 2.46), (2.21, None))                  # max(2.2 x 0.99, 2.46 x 0.9 = 2.214)
-        self.assertEqual(M.levels_for(pos, 2.30), (2.18, None))                  # 지지 2.2 -1% = 2.178
-        self.assertIsNone(M.levels_for(pos, 2.15))                               # 체결가가 손절가 아래
+        self.assertEqual(M.levels_for(pos, 2.46), (2.21, None))                  # max(2.2 x 0.97, 2.46 x 0.9 = 2.214)
+        self.assertEqual(M.levels_for(pos, 2.30), (2.13, None))                  # 지지 2.2 -3% = 2.134
+        self.assertIsNone(M.levels_for(pos, 2.12))                               # 체결가가 손절가 아래
         self.assertEqual(M.levels_for({"signal_low": 2.0}, 2.40), (2.28, 2.52))  # 깃발은 그대로 -5% / +5%
 
     def test_fill_message(self):
