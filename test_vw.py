@@ -447,7 +447,8 @@ class Live(Base):
 
     def live(self, pb, go=None, cfg=CFG4):
         VL._pb = lambda: pb
-        L = VL.VWLive(dict(cfg, rt=dict(cfg.get("rt") or {}, enabled=False)))   # ⚡ 는 test_rt.py (실제 state/rt_* 안 건드림)
+        L = VL.VWLive(dict(cfg, rt=dict(cfg.get("rt") or {}, enabled=False),     # ⚡ 는 test_rt.py, 🎯 는 test_czv1.py
+                           cz=dict(cfg.get("cz") or {}, enabled=False)))         # (실제 state/rt_* · cz1_* 안 건드림)
         L.toss, L.paper, L.go, L.log = NoToss(), self.R, go, (lambda m: None)    # go: B (없으면 끔 - 실제 state 파일 안 건드림)
         L.queue = os.path.join(self.tmp, "q.jsonl")                              # 실전 신호 파일 대신 (실제 파일 안 건드림)
         self.R.tick_sec = 0

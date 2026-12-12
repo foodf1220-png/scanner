@@ -21,9 +21,14 @@ vw_live.py - VWAP 2.5σ 양봉 모의매매 (서버 vw-paper.service, 평일 뉴
   ⚡ 실시간돌파매매 +7 (12/12~, RTPaper, rt_core) = 15초마다 +10% 종목 검색 -> 당일 고가를 찍고 2분 이상 쉰 종목이 2초마다 토스
        현재가로 고가를 넘으면 돌파 -> 8초 (실전 봇 신호→주문 딜레이) 뒤 토스 현재가로 가상 체결, 익절 +7 / 손절 -3,
        5분 안에 +4.5% (5% 부근) 못 가면 청산. 거래마다 딜레이 초·% 기록 (자세한 건 rt_core.py)
+       -> 12/12 저녁 +3 · 5분 +2% · 최대 60분, 12/12 밤 '모의매매는 하지말고 신호만' -> rt.signal_only (돌파 알림·기록만)
+  🎯 C자리 +10 (12/12~, CZPaper, czv1_core = 사용자 'C자리 자동매매 전략 V1.0') = 장 전 야후 '+30%' 검색으로 어제 급등 기억
+       (state/cz1_memory.json, 장 마감 때 오늘 급등도 저장) -> 급등일 1분봉으로 급등 시작·고점·시간 -> 오늘 3분봉 마감마다
+       급등폭 50% 아래 매집 구간에서 거래량 1.2배 + 양봉·직전 종가 이상 (매수세 버전은 + 봉 위쪽 마감) + 매집 시간 >= 급등 시간
+       이면 현재가로 가상 매수 -> 손절 지지 저점 -1% (최대 -10%), +10% 닿은 뒤 3분봉 첫 음봉에 청산, 15:58 정리
 [기록] A: state/vw_state.json (열린 가상 포지션·오늘 신호, 재시작해도 이어감), state/vw_trades.jsonl (끝난 거래 + 신호 특징),
        state/vw_signals.jsonl (모든 신호 특징·버전별 결정) / B: state/go_state.json, go_trades.jsonl, go_signals.jsonl
-       / ⚡: state/rt_state.json, rt_trades.jsonl, rt_signals.jsonl
+       / ⚡: state/rt_state.json, rt_trades.jsonl, rt_signals.jsonl / 🎯: state/cz1_state.json, cz1_trades.jsonl, cz1_signals.jsonl
        logs/vw_live_YYYYMMDD.log (둘 다)
 [실행] python vw_live.py          실시간 (서비스)
        python vw_live.py --check  최근 장으로 검색·판단 한 번 (알림·기록 없음)
@@ -37,6 +42,7 @@ import traceback
 
 import pandas as pd
 
+import czv1_core as CV
 import fl_core as FC
 import go_core as GC
 import rt_core as RC
@@ -55,6 +61,10 @@ GO_SIGNALS_FILE = os.path.join(FC.STATE_DIR, "go_signals.jsonl")
 RT_STATE_FILE = os.path.join(FC.STATE_DIR, "rt_state.json")             # ⚡ 실시간돌파매매 (12/12 추가, B 대신) - 따로 기록
 RT_TRADES_FILE = os.path.join(FC.STATE_DIR, "rt_trades.jsonl")
 RT_SIGNALS_FILE = os.path.join(FC.STATE_DIR, "rt_signals.jsonl")
+CZ_STATE_FILE = os.path.join(FC.STATE_DIR, "cz1_state.json")            # 🎯 C자리 V1.0 (12/12 추가) - 따로 기록
+CZ_TRADES_FILE = os.path.join(FC.STATE_DIR, "cz1_trades.jsonl")
+CZ_SIGNALS_FILE = os.path.join(FC.STATE_DIR, "cz1_signals.jsonl")
+CZ_MEMORY_FILE = os.path.join(FC.STATE_DIR, "cz1_memory.json")          # 날짜별 +30% 급등 종목 (다음날 감시용 기억)
 FEAT_KEYS = ("gap", "vwap", "sigma", "sigma_pct", "lower", "dist_sigma", "dollar_m", "bar_open", "bar_close")
 
 
@@ -470,6 +480,205 @@ class RTPaper(VWPaper):
         return out
 
 
+class CZPaper(VWPaper):
+    """🎯 C자리 V1.0 (12/12~ 사용자 스펙): 전날 +30% 급등 종목을 기억 (state/cz1_memory.json) -> 오늘 3분봉으로
+    급등폭 50% 아래 매집 구간에서 거래량 증가 + 가격 상승(하락 멈춤) 이면 가상 매수 -> 손절 = 지지 저점 -1% (최대 -10%),
+    +10% 닿은 뒤 3분봉 첫 음봉에 청산. 판단은 czv1_core (백테스트 czv1_backtest 와 같은 함수). 버전 = 가격 조건 (pa) 만 다름"""
+
+    def __init__(self, cfg, log=print, dry=False, state_file=CZ_STATE_FILE, trades_file=CZ_TRADES_FILE,
+                 signals_file=CZ_SIGNALS_FILE, sender=None, memory_file=CZ_MEMORY_FILE):
+        c = cfg.get("cz") or {}
+        sub = dict(cfg, title=c.get("title") or CV.CV_DEFAULTS["title"], research=dict(cfg["research"], variants=c["variants"]))
+        super().__init__(sub, log, dry, state_file, trades_file, signals_file, sender)
+        self.P = CV.cv_cfg(cfg)
+        self.memory_file = memory_file
+        self.mem = {}                                                      # 오늘 감시: {종목: dict(info, post_d, chg, dollar)}
+        self.mem_day, self.mem_src = None, ""
+
+    def pv(self, v):
+        return dict(self.P, pa=v.get("pa", self.P["pa"]))
+
+    def exit_text(self, v):
+        P = self.P
+        return (f"{'매수세 (봉 위쪽 마감)' if v.get('pa') == 'buy' else '양봉·직전 종가 이상'} · 거래량 {P['vol_mult']:g}배 · "
+                f"매집 {P['time_ratio_min']:g}배 · +{P['arm_pct']:g}% 뒤 3분봉 첫 음봉 · 손절 지지 -{P['sl_buffer_pct']:g}% (최대 -{P['max_risk_pct']:g}%)")
+
+    def describe(self):
+        return ", ".join(f"{v['name']} {self.exit_text(v)}" for v in self.variants)
+
+    # ───────── 기억 (전날 급등) ─────────
+    def load_memory(self, day):
+        try:
+            with open(self.memory_file, encoding="utf-8") as f:
+                return (json.load(f) or {}).get(str(day))
+        except (OSError, ValueError):
+            return None
+
+    def save_memory(self, day, mem):
+        if self.dry:
+            return
+        allm = {}
+        try:
+            with open(self.memory_file, encoding="utf-8") as f:
+                allm = json.load(f) or {}
+        except (OSError, ValueError):
+            allm = {}
+        allm[str(day)] = mem
+        allm = dict(sorted(allm.items())[-10:])                            # 최근 10 거래일만
+        os.makedirs(os.path.dirname(self.memory_file), exist_ok=True)
+        tmp = self.memory_file + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(allm, f, ensure_ascii=False)
+        os.replace(tmp, self.memory_file)
+
+    def watch_text(self):
+        head = f"🧪 {self.title} · 오늘 감시 (어제 +{self.P['surge_min_pct']:g}% 급등 {len(self.mem)}종목)"
+        if not self.mem:
+            return head + "\n어제 조건 맞는 급등 없음 - 오늘 C자리 매매 없음"
+        rows = []
+        for tk, m in sorted(self.mem.items(), key=lambda a: -a[1]["dollar"]):
+            i = m["info"]
+            rows.append(f"{tk} +{m['chg']:.0f}% · 급등 {money(i['S'])}→{money(i['H'])} ({i['Ts']:.0f}분) · 반값 {money(CV.half(i, self.P))}")
+        return head + "\n" + "\n".join(rows)
+
+    # ───────── 신호·매수 (3분봉 마감마다) ─────────
+    def entered(self, vid, tk):
+        return (sum(1 for r in self.today_rows(vid) if r["tk"] == tk)
+                + sum(1 for p in self.open if p["v"] == vid and p["tk"] == tk))
+
+    def check_bar(self, tk, post, W, t_bar):
+        """고점 뒤 3분봉 (급등일 + 오늘 끝난 봉, 마지막 = t_bar) -> 이번 봉에 사는 버전 [(v, 특징)] (없으면 [])"""
+        m = self.mem.get(tk)
+        if m is None or not len(post) or post.index[-1] != t_bar or t_bar < W["open"]:
+            return []
+        P, bm = self.P, pd.Timedelta(minutes=self.P["bar_min"])
+        t_end = t_bar + bm
+        if t_bar < W["buy_start"] or t_end > W["buy_end"]:
+            return []
+        B = CV.arrays(post)
+        z = CV.run_zone(B, m["info"], P)
+        k = len(post) - 1
+        today = post.index >= W["open"]
+        cum = float((B["c"][today] * B["v"][today]).sum())
+        out = []
+        for v in self.variants:
+            if self.entered(v["id"], tk) >= P["max_entries_per_ticker"]:
+                continue
+            why = CV.entry_check(z, k, B, t_end, W, cum, self.pv(v))
+            if why is None:
+                n = int(P["vol_avg_bars"])
+                h, l, c = B["h"][k], B["l"][k], B["c"][k]
+                f = dict(bar=f"{t_bar:%H:%M}", L=round(z.L, 6), M=round(z.M, 6), S=m["info"]["S"], H=m["info"]["H"],
+                         Ts=m["info"]["Ts"], Ta=round(CV.trade_min(z.tL, t_end, m["info"], W), 1),
+                         tL=f"{pd.Timestamp(z.tL).tz_convert(FC.ET_S):%m/%d %H:%M}",
+                         volx=round(B["v"][k] / float(B["v"][k - n:k].mean()), 2),
+                         close_pos=round((c - l) / (h - l), 2) if h > l else None, bar_close=c, chg_d=m["chg"])
+                f["ratio"] = round(f["Ta"] / m["info"]["Ts"], 2)
+                out.append((v, f))
+        return out
+
+    def buy(self, tk, hits, px, src, now):
+        """같은 봉에서 산 버전들을 한 알림으로. 손절 = 지지 저점 -1% (체결가 -10% 보다 멀면 -10%)"""
+        n = self.nth.get(tk, 0) + 1
+        self.nth[tk] = n
+        E = px * (1 + FC.slip_pct(px, self.c) / 100)
+        f = dict(hits[0][1], price=px, nth=n, et=f"{pd.Timestamp(now).tz_convert(FC.ET_S):%H:%M:%S}")
+        SL = round_near(CV.stop_of(E, f["L"], self.P))
+        arm = round_near(E * (1 + self.P["arm_pct"] / 100))
+        bought, decide = [], {}
+        for v, _ in hits:
+            why = self.block(v, tk, now)
+            if why:
+                decide[v["id"]] = why
+                continue
+            self.open.append(dict(v=v["id"], name=v["name"], tk=tk, t_in=iso(now), px=px, E=E, TP=arm, SL=SL, nth=n, hold=0.0,
+                                  live=False, src=src, feat=f, armed=False))
+            decide[v["id"]] = "매수"
+            bought.append(v)
+        self.signals.append(dict(tk=tk, t=iso(now), px=px, key=f"{tk}|{f['bar']}", bought=bool(bought)))
+        self.append(self.signals_file, CZ_SIGNALS_FILE, dict(day=self.day, tk=tk, t=iso(now), **f, decide=decide))
+        self.save()
+        if not bought:
+            self.log(f"[{self.title}] {tk} 신호 - 계좌 규칙으로 안 삼 ({decide})")
+            return
+        names = "·".join(v["name"] for v in bought)
+        self.log(f"[{self.title}] {tk} 매수 {money(E)} ({src}) · {names} · {f}")
+        self.send(f"🧪 {self.title} · {tk} 매수 {money(E)}" + (f" ({names})" if self.multi() else "") + "\n"
+                  f"손절 {money(SL)} ({(SL / E - 1) * 100:+.1f}%, 지지 {money(f['L'])} 아래) · +{self.P['arm_pct']:g}% "
+                  f"{money(arm)} 닿은 뒤 3분봉 첫 음봉에 청산\n"
+                  f"어제 {money(f['S'])}→{money(f['H'])} 급등 ({f['Ts']:.0f}분) · 반값 {money(f['M'])} · "
+                  f"매집 {f['Ta']:.0f}분 ({f['ratio']:.1f}배) · 거래량 {f['volx']:.1f}배")
+
+    # ───────── 청산 ─────────
+    def _exit_check(self, p, px, now, flat):
+        """정리 시각 -> 손절 (지지 붕괴) -> +10% 닿으면 '익절 감시' 시작 (청산은 3분봉 마감 때 bar_exit)"""
+        if flat:
+            return px, "flat"
+        if px <= p["SL"]:
+            return min(px, p["SL"]), "sl"
+        if not p.get("armed") and px >= p["TP"]:
+            self.arm(p, now, px)
+        return None
+
+    def arm(self, p, now, px):
+        p["armed"], p["t_arm"] = True, iso(now)
+        self.log(f"[{self.title}] {p['tk']} +{self.P['arm_pct']:g}% 닿음 ({money(px)}) - 이제 3분봉 첫 음봉에 청산")
+        self.save()
+
+    def bar_check(self, now, bars_by_tk):
+        """끝난 1분봉 (진입한 분 다음부터) 저가·고가로 손절·+10% 닿음 확인 (토스 4초 사이)"""
+        slip = lambda x: x * (1 - FC.slip_pct(x, self.c) / 100)
+        done = []
+        for p in list(self.open):
+            bars = bars_by_tk.get(p["tk"])
+            if bars is None or not len(bars):
+                continue
+            t0 = pd.Timestamp(p["t_in"]).tz_convert(FC.ET_S).floor("min")
+            for t, b in bars[bars.index > t0].iterrows():
+                if b["Low"] <= p["SL"]:
+                    X = min(float(b["Open"]), p["SL"])
+                    done.append(self.close(p, slip(X), "sl", now))
+                    self.log(f"[{self.title}] {p['tk']} 손절 - 뉴욕 {t:%H:%M} 1분봉 저가 {money(b['Low'])}")
+                    break
+                if not p.get("armed") and b["High"] >= p["TP"]:
+                    self.arm(p, t, float(b["High"]))
+        self._report(done, now)
+
+    def bar_exit(self, now, bars3_by_tk, t_bar, quote, W):
+        """3분봉 t_bar 마감: +10% 닿은 포지션이 그 봉 (닿은 봉부터) 음봉이면 지금 가격으로 청산"""
+        slip = lambda x: x * (1 - FC.slip_pct(x, self.c) / 100)
+        hits = []
+        for p in self.open:
+            if not p.get("armed"):
+                continue
+            b = bars3_by_tk.get(p["tk"])
+            if b is None or t_bar not in b.index:
+                continue
+            if t_bar < pd.Timestamp(p["t_arm"]).tz_convert(FC.ET_S).floor(f"{self.P['bar_min']}min"):
+                continue
+            B = CV.arrays(b[b.index <= t_bar])
+            if CV.reversal(self.P["exit"], len(B["t"]) - 1, B, CV.ema_of(B["c"], int(self.P["ema_len"]))):
+                hits.append(p)
+        if not hits:
+            return
+        q = quote(sorted({p["tk"] for p in hits}), W)
+        done = []
+        for p in hits:
+            px = q.get(p["tk"], (None, None))[0]
+            if px is None:
+                continue
+            X = slip(px)
+            done.append(self.close(p, X, "tp" if X > p["E"] else "sl", now))
+            self.log(f"[{self.title}] {p['tk']} 3분봉 음봉 (뉴욕 {t_bar:%H:%M}) - 청산 {money(px)}")
+        self._report(done, now)
+
+    def day_note(self):
+        tks = sorted(self.mem)
+        head = f"어제 +{self.P['surge_min_pct']:g}% 급등 기억 {len(tks)}종목" + (f" ({', '.join(tks[:10])})" if tks else "")
+        nb = sum(1 for s in self.signals if s.get("bought"))
+        return [head, f"C자리 신호 {len(self.signals)}건 · 매수 {nb}건" if self.signals else "오늘 C자리 신호 없음"]
+
+
 class VWLive:
     def __init__(self, cfg, check=False):
         self.c, self.P, self.check = cfg, cfg["pattern"], check
@@ -481,6 +690,8 @@ class VWLive:
         self.rt = RTPaper(cfg, self.log, dry=check) if (cfg.get("rt") or {}).get("enabled") else None   # ⚡ (12/12~)
         self.rt_watch, self.rt_arm, self.rt_pend, self.rt_fired = {}, {}, [], set()
         self.rt_next_scan, self.rt_err_t = None, 0.0
+        self.cz = CZPaper(cfg, self.log, dry=check) if (cfg.get("cz") or {}).get("enabled") else None   # 🎯 C자리 V1.0 (12/12~)
+        self.cz_last_bar = None
         self.live = cfg["live"] if (cfg.get("live") or {}).get("enabled") else None   # 실전 A (12/11~)
         self.queue = QUEUE
         self.kmin = min([self.P["sigma_k"]] + [VC.sigma_of(v, self.P) for v in self.paper.variants]
@@ -577,7 +788,7 @@ class VWLive:
 
     # ───────── 1분봉 마감 ─────────
     def papers(self):
-        return [self.paper] + ([self.go] if self.go else []) + ([self.rt] if self.rt else [])
+        return [self.paper] + ([self.go] if self.go else []) + ([self.rt] if self.rt else []) + ([self.cz] if self.cz else [])
 
     # ───────── ⚡ 실시간돌파매매 (12/12~) ─────────
     def rt_scan(self, now, W):
@@ -674,6 +885,78 @@ class VWLive:
                                      age_s=ag, chg=chg, dollar_m=w.get("dollar_m")))
             self.log(f"⚡ [{rt.title}] {tk} 돌파 {money(a['level'])} → {money(px)} (토스 시세 {ag}초 전) · "
                      f"{R['entry_delay_sec']:g}초 뒤 그 가격으로 가상 체결")
+
+    # ───────── 🎯 C자리 V1.0 ─────────
+    def cz_screen(self, day):
+        """야후 '+30% 이상' 검색 한 번 -> 그 날 급등 (장 전이면 전날 장, 마감 무렵이면 오늘)"""
+        pb, P = _pb(), self.cz.P
+        yf = pb._yf()
+        q = yf.EquityQuery("and", [yf.EquityQuery("gte", ["percentchange", P["surge_min_pct"]]),
+                                   yf.EquityQuery("is-in", ["exchange", *pb.EXCHANGES])])
+        quotes = yf.screen(q, sortField="percentchange", sortAsc=False, size=250).get("quotes", [])
+        return CV.memory_from_quotes(quotes, self.uni, day, P, pb.epoch_date)
+
+    def cz_prepare(self, now, W):
+        """하루 한 번: 전날 +30% 급등 기억 (장 전 야후 검색 > 기억 파일 > 일봉) + 급등일 1분봉으로 급등폭·시간·고점 뒤 3분봉"""
+        cz, P = self.cz, self.cz.P
+        D = CV.prev_trading_day(W["open"].date(), lambda d: FC.market_hours(d, self.c))
+        mem, src = None, ""
+        if now < W["open"]:
+            try:
+                mem, src = self.cz_screen(D), "장 전 야후 검색"
+                cz.save_memory(D, mem)
+            except Exception as e:
+                self.log(f"[{cz.title}] 장 전 검색 실패 ({type(e).__name__}: {e}) - 기억 파일로")
+        if mem is None:
+            mem, src = cz.load_memory(D), "기억 파일"
+        if mem is None:
+            daily = _pb().download(sorted(self.uni), chunk=100, period="5d", interval="1d")
+            mem, src = CV.memory_from_daily(daily, D, P), "일봉"
+            cz.save_memory(D, mem)
+        W_d = day_windows(D, self.c)
+        data = _pb().download(sorted(mem), period="5d", interval="1m", prepost=False) if mem else {}
+        cz.mem, cz.mem_day, cz.mem_src = {}, str(D), src
+        for tk, x in mem.items():
+            d1 = FC.regular_1m(data.get(tk), W_d)
+            if d1.empty:
+                self.log(f"[{cz.title}] {tk} 급등일 1분봉 없음 - 감시 안 함")
+                continue
+            if abs(float(d1["Close"].iat[-1]) / x["close"] - 1) > 0.10:
+                self.log(f"[{cz.title}] {tk} 일봉·1분봉 종가가 10% 넘게 다름 (분할?) - 감시 안 함")
+                continue
+            info = CV.surge_info(d1, x["pc"], W_d)
+            cz.mem[tk] = dict(info=info, post_d=CV.post_peak_bars(d1, info, P), chg=x["chg"], dollar=x["dollar"])
+        self.log(f"[{cz.title}] {D} +{P['surge_min_pct']:g}% 급등 {len(mem)}종목 ({src}) -> 오늘 감시 {len(cz.mem)}종목: "
+                 + ", ".join(f"{tk} +{m['chg']:.0f}%" for tk, m in cz.mem.items()))
+        if now < W["open"]:                                                 # 재시작 때는 다시 안 보냄
+            cz.send(cz.watch_text())
+
+    def cz_step(self, now, W):
+        """3분봉 마감마다 (bar_grace 초 뒤): 감시 종목 오늘 1분봉 -> 3분봉 -> 보유 청산 (음봉) -> 신호면 가상 매수"""
+        cz, P = self.cz, self.cz.P
+        bm = pd.Timedelta(minutes=P["bar_min"])
+        grace = pd.Timedelta(seconds=float(self.c.get("bar_grace_sec", 6)))
+        t_bar = (now - grace).floor(f"{P['bar_min']}min") - bm                 # 방금 끝난 봉 시작 시각
+        if t_bar < W["open"] or t_bar == self.cz_last_bar or not cz.mem:
+            return
+        self.cz_last_bar = t_bar
+        tks = sorted(cz.mem)
+        data = _pb().download(tks, period="1d", interval="1m", prepost=False)
+        bars3 = {}
+        for tk in tks:
+            bt = CV.to_bars(before(FC.regular_1m(data.get(tk), W), t_bar + bm), P["bar_min"])
+            bars3[tk] = pd.concat([cz.mem[tk]["post_d"], bt]) if len(bt) else cz.mem[tk]["post_d"]
+        cz.bar_exit(now, bars3, t_bar, self.quote, W)
+        if now >= W["flat"]:
+            return
+        for tk in tks:
+            hits = cz.check_bar(tk, bars3[tk], W, t_bar)
+            if hits:
+                q = self.quote([tk], W)
+                if tk in q:
+                    cz.buy(tk, hits, q[tk][0], q[tk][1], now)
+                else:
+                    self.log(f"[{cz.title}] {tk} 신호 - 현재가 없음, 안 삼")
 
     def go_time(self, W):
         return W["open"].normalize() + pd.Timedelta(minutes=VC._hm(self.go.G["check_et"]))
@@ -816,6 +1099,12 @@ class VWLive:
                     x.day_end(now, W, self.quote)
             return
         self.uni = load_universe()
+        if self.cz:
+            try:
+                self.cz_prepare(now, W)
+            except Exception as e:
+                self.log(f"{self.cz.title} 기억 준비 오류: {type(e).__name__}: {e}")
+                traceback.print_exc()
         tq = "?"
         if self.toss.enabled:
             try:
@@ -831,7 +1120,9 @@ class VWLive:
                  + (f"{self.rt.title}: {self.rt.R['scan_sec']:g}초마다 +{self.rt.R['chg_min_pct']:g}% 검색 · 당일 고가 "
                     f"{self.rt.R['base_bars']}봉 쉬고 돌파 (토스 {self.rt.R['poll_sec']:g}초, 추격 +{self.rt.R['max_chase_pct']:g}%까지) · "
                     + ("" if self.rt.signal_only else f"{self.rt.R['entry_delay_sec']:g}초 딜레이 체결 · ")
-                    + f"{self.rt.describe()} | " if self.rt else "") +
+                    + f"{self.rt.describe()} | " if self.rt else "")
+                 + (f"{self.cz.title}: 어제 +{self.cz.P['surge_min_pct']:g}% 급등 {len(self.cz.mem)}종목 3분봉 감시 · "
+                    f"{self.cz.describe()} | " if self.cz else "") +
                  f"계좌 (전략마다 따로) 동시 {A['max_positions']} · "
                  f"종목당 {A['max_entries_per_ticker']}번 · -{A['day_stop_pct']:g}% · {A['loss_streak']}연패 {A['rest_min']}분 쉼 | "
                  + (f"현재가 토스 - {tq}" if self.toss.enabled else "현재가 야후 (토스 키 없음)"))
@@ -846,6 +1137,13 @@ class VWLive:
             now = now_et()
             if now >= W["flat"]:
                 self.log(f"정리 시각 {clk(W['flat'])} - 가상 포지션 정리·요약 후 종료")
+                if self.cz:
+                    try:                                                    # 내일 C자리 감시용 (내일 장 전 검색이 안 될 때 씀)
+                        mem = self.cz_screen(W["open"].date())
+                        self.cz.save_memory(W["open"].date(), mem)
+                        self.log(f"[{self.cz.title}] 오늘 +{self.cz.P['surge_min_pct']:g}% 급등 {len(mem)}종목 기억: {', '.join(mem)}")
+                    except Exception as e:
+                        self.log(f"[{self.cz.title}] 오늘 급등 기억 실패: {type(e).__name__}: {e}")
                 for x in self.papers():                                     # A, B 따로 요약
                     try:
                         x.day_end(now, W, self.quote)
@@ -859,6 +1157,8 @@ class VWLive:
                 steps.append((f"{self.rt.title} 검색", lambda: self.rt_scan(now, W)))
             if self.rt:
                 steps.append((f"{self.rt.title} 현재가", lambda: self.rt_hot(now, W)))
+            if self.cz and self.cz.mem:
+                steps.append((f"{self.cz.title} 3분봉", lambda: self.cz_step(now, W)))
             if now <= W["buy_end"] and (self.next_scan is None or now >= self.next_scan):
                 self.next_scan = now + pd.Timedelta(seconds=float(cfg.get("scan_sec", 120)))
                 steps.append(("검색", lambda: self.scan(now, W)))

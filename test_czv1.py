@@ -1,0 +1,382 @@
+# -*- coding: utf-8 -*-
+"""test_czv1.py - C자리 V1.0 (czv1_core · czv1_backtest · vw_live CZPaper · VWLive.cz_*) 검증. 실행: python -m unittest test_czv1 -v
+모의 흐름은 가짜 야후 (검색·1분봉) · 가짜 현재가 · 임시 파일만 씀 (실제 state/cz1_* · 텔레그램 안 건드림)"""
+import json
+import os
+import shutil
+import tempfile
+import unittest
+
+import numpy as np
+import pandas as pd
+
+import czv1_backtest as CB
+import czv1_core as CV
+import fl_core as FC
+import vw_core as VC
+import vw_live as VL
+
+CFG = VC.load_config()
+P0 = dict(CV.CV_DEFAULTS)
+D, T = "2026-12-01", "2026-12-02"
+WD, WT = FC.day_windows(pd.Timestamp(D).date(), CFG), FC.day_windows(pd.Timestamp(T).date(), CFG)
+
+
+def at(day, hhmm, sec=0):
+    return FC.at(day, hhmm) + pd.Timedelta(seconds=sec)
+
+
+def m1(day, start, rows):
+    idx = pd.date_range(at(day, start), periods=len(rows), freq="1min")
+    return pd.DataFrame(rows, index=idx, columns=["Open", "High", "Low", "Close", "Volume"]).astype(float)
+
+
+INFO = dict(S=2.0, tS=at(D, "09:30"), H=3.0, tH=at(D, "10:00"), Ts=30.0, pc=2.0, d_open=WD["open"], d_close=WD["close"])
+
+
+def post_bars(rows, start=(T, "09:30")):
+    """3분봉 목록 (o, h, l, c, v) -> numpy dict (+ Zone 으로 L_prev 채움)"""
+    idx = pd.date_range(at(*start), periods=len(rows), freq="3min")
+    o, h, l, c, v = (np.array(x, dtype=float) for x in zip(*rows))
+    return dict(o=o, h=h, l=l, c=c, v=v, t=idx)
+
+
+def run_zone(B, info=INFO, P=P0):
+    z = CV.Zone(info, P)
+    B["L_prev"] = [z.push(B["t"][k], B["o"][k], B["h"][k], B["l"][k], B["c"][k]) for k in range(len(B["t"]))]
+    return z
+
+
+# 고점 3.0 · 시작 2.0 · 반값 2.5: 2.40 까지 내려와 (k=2, 09:36) 옆으로 기다가 k=14 (10:12~10:15) 거래량 2배 양봉 위쪽 마감
+BASE = [(2.6, 2.62, 2.5, 2.52, 1000), (2.52, 2.53, 2.45, 2.46, 1000), (2.46, 2.47, 2.40, 2.43, 1000)] + \
+       [(2.43, 2.46, 2.42, 2.44, 1000)] * 11 + [(2.44, 2.49, 2.43, 2.485, 2000)]
+
+
+class Core(unittest.TestCase):
+    def test_config(self):
+        """12/12 사용자 스펙: 전일 +30% · 급등폭 50% 되돌림 · 3분봉 · +10% 뒤 3분봉 하락 전환"""
+        self.assertEqual((P0["surge_min_pct"], P0["retrace_pct"], P0["bar_min"], P0["arm_pct"]), (30.0, 50.0, 3, 10.0))
+
+    def test_surge_info_gap_and_intraday(self):
+        gap = m1(D, "09:30", [(2.6, 2.7, 2.55, 2.65, 1e5), (2.65, 3.0, 2.6, 2.9, 1e5), (2.9, 2.95, 2.7, 2.8, 1e5)])
+        a = CV.surge_info(gap, 2.0, WD)                                            # 갭 시작 -> S = 전전날 종가, 시각 = 개장
+        self.assertEqual((a["S"], a["tS"], a["H"], a["tH"], a["Ts"]), (2.0, WD["open"], 3.0, at(D, "09:31"), 2.0))
+        intra = m1(D, "09:30", [(2.1, 2.1, 1.8, 1.9, 1e5), (1.9, 2.5, 1.85, 2.4, 1e5), (2.4, 3.0, 2.3, 2.9, 1e5)])
+        b = CV.surge_info(intra, 2.0, WD)                                          # 장중 저점 1.8 (09:30) 에서 시작
+        self.assertEqual((b["S"], b["tS"], b["tH"], b["Ts"]), (1.8, at(D, "09:30"), at(D, "09:32"), 3.0))
+        self.assertEqual(CV.half(b, P0), 2.4)
+
+    def test_to_bars_3min(self):
+        x = m1(T, "09:30", [(1, 2, 0.5, 1.5, 10)] * 7)
+        b = CV.to_bars(x, 3)
+        self.assertEqual(list(b.index), [at(T, "09:30"), at(T, "09:33"), at(T, "09:36")])
+        self.assertEqual(list(b["Volume"]), [30, 30, 10])
+
+    def test_entry_signal(self):
+        B = post_bars(BASE)
+        z = run_zone(B)
+        k = len(BASE) - 1
+        t_end = B["t"][k] + pd.Timedelta(minutes=3)
+        self.assertEqual((z.L, z.tL), (2.40, at(T, "09:36")))
+        self.assertIsNone(CV.entry_check(z, k, B, t_end, WT, 1e6, P0))           # 매집 39분 / 급등 30분 = 1.3배
+        self.assertEqual(CV.entry_check(z, k, B, t_end, WT, 1e6, dict(P0, time_ratio_min=1.5)), "매집 시간 부족 (1.30배)")
+        self.assertEqual(CV.entry_check(z, k, B, t_end, WT, 1e6, dict(P0, vol_mult=2.5)), "거래량 증가 부족")
+        self.assertEqual(CV.entry_check(z, k, B, t_end, WT, 1e4, P0), "거래대금·가격 부족")
+
+    def test_volume_without_price(self):
+        """거래량만 튀고 밀린 봉 vs 매수세 (사용자가 중요하게 본 구분)"""
+        B = post_bars(BASE[:-1] + [(2.46, 2.47, 2.43, 2.44, 2000)])               # 거래량 2배인데 음봉
+        z = run_zone(B)
+        k = len(BASE) - 1
+        self.assertEqual(CV.entry_check(z, k, B, B["t"][k] + pd.Timedelta(minutes=3), WT, 1e6, P0), "거래량만 튀고 가격 안 오름")
+        B = post_bars(BASE[:-1] + [(2.44, 2.49, 2.43, 2.45, 2000)])               # 양봉이지만 아래쪽 마감 (윗꼬리)
+        z = run_zone(B)
+        t_end = B["t"][k] + pd.Timedelta(minutes=3)
+        self.assertEqual(CV.entry_check(z, k, B, t_end, WT, 1e6, P0), "봉 아래쪽 마감 (매수세 약함)")
+        self.assertIsNone(CV.entry_check(z, k, B, t_end, WT, 1e6, dict(P0, pa="stop")))
+
+    def test_zone_rules(self):
+        B = post_bars(BASE[:-1] + [(2.44, 2.52, 2.43, 2.51, 2000)])               # 반값 2.5 위에서 마감 = 돌파 뒤
+        z = run_zone(B)
+        k = len(BASE) - 1
+        self.assertEqual(CV.entry_check(z, k, B, B["t"][k] + pd.Timedelta(minutes=3), WT, 1e6, P0), "매집 구간 위 (돌파 뒤)")
+        B = post_bars(BASE[:-1] + [(2.44, 2.49, 2.39, 2.485, 2000)])              # 새 저점 2.39
+        z = run_zone(B)
+        self.assertEqual(CV.entry_check(z, k, B, B["t"][k] + pd.Timedelta(minutes=3), WT, 1e6, P0), "지지 저점 깨짐 (새 저점)")
+        B = post_bars([(2.9, 2.95, 2.8, 2.85, 1000)] * 12 + [(2.85, 2.9, 2.84, 2.89, 3000)])
+        z = run_zone(B)
+        self.assertEqual(CV.entry_check(z, 12, B, B["t"][12] + pd.Timedelta(minutes=3), WT, 1e6, P0), "아직 급등폭 50% 안 내려옴")
+        z = run_zone(post_bars(BASE + [(2.5, 3.05, 2.5, 3.0, 5000)]))
+        self.assertTrue(z.dead.startswith("고점 돌파"))
+        z = run_zone(post_bars(BASE + [(2.4, 2.4, 1.95, 2.0, 5000)]))
+        self.assertTrue(z.dead.startswith("급등 시작가"))
+
+    def test_time_ratio_across_days(self):
+        """급등일 15:30 에 저점 -> 다음날 09:45 까지 = 30분 + 15분 = 45분"""
+        self.assertEqual(CV.trade_min(at(D, "15:30"), at(T, "09:45"), INFO, WT), 45.0)
+        self.assertEqual(CV.trade_min(at(T, "09:36"), at(T, "10:15"), INFO, WT), 39.0)
+
+    def test_reversal_kinds(self):
+        B = post_bars([(2.0, 2.2, 1.9, 2.1, 1), (2.1, 2.15, 2.0, 2.05, 1), (2.05, 2.06, 1.95, 1.98, 1)])
+        self.assertFalse(CV.reversal("prev_low", 1, B))                            # 2.05 >= 1.9
+        self.assertTrue(CV.reversal("prev_low", 2, B))                             # 1.98 < 2.0
+        self.assertTrue(CV.reversal("red2", 2, B))
+        self.assertFalse(CV.reversal("red2", 1, B))                                # 앞 봉 양봉
+        self.assertTrue(CV.reversal("lower", 2, B))
+        self.assertTrue(CV.reversal("ema", 2, B, ema=np.array([2.0, 2.0, 2.0])))
+
+    def test_stop(self):
+        self.assertAlmostEqual(CV.stop_of(2.5, 2.4, P0), 2.376)                    # 지지 -1%
+        self.assertAlmostEqual(CV.stop_of(3.0, 2.4, P0), 2.7)                      # 너무 멀면 체결가 -10%
+
+
+class Exits(unittest.TestCase):
+    """czv1_backtest.exit_sim: +10% 전엔 손절·마감만, +10% 뒤 3분봉 하락 전환"""
+
+    def B(self, rows):
+        return post_bars(rows)
+
+    def test_wait_then_reversal(self):
+        B = self.B([(2.0, 2.1, 1.98, 2.08, 1), (2.08, 2.2, 2.05, 2.18, 1), (2.18, 2.3, 2.15, 2.28, 1),
+                    (2.28, 2.29, 2.1, 2.12, 1), (2.11, 2.12, 2.0, 2.05, 1)])
+        X, why, t = CB.exit_sim(B, 0, 2.0, 1.9, P0, "prev_low", None)               # +10% = 2.2 (봉 1) -> 봉 3 종가 2.12 < 봉 2 저가 2.15
+        self.assertEqual((X, why, t), (2.11, "rev", at(T, "09:42")))
+        self.assertEqual(CB.exit_sim(B, 0, 2.0, 1.9, P0, "tp", None)[:2], (2.2, "tp"))
+
+    def test_no_exit_before_plus10(self):
+        B = self.B([(2.0, 2.1, 1.98, 2.08, 1), (2.08, 2.09, 1.99, 2.0, 1), (2.0, 2.01, 1.95, 1.96, 1)])
+        self.assertEqual(CB.exit_sim(B, 0, 2.0, 1.9, P0, "prev_low", None)[1], "flat")   # 음봉·저가 이탈이어도 +10% 전이면 기다림
+
+    def test_stop_first(self):
+        B = self.B([(2.0, 2.25, 1.85, 2.0, 1), (2.0, 2.1, 1.95, 2.0, 1)])
+        self.assertEqual(CB.exit_sim(B, 0, 2.0, 1.9, P0, "tp", None)[:2], (1.9, "sl"))   # 같은 봉에 둘 다 -> 손절 먼저
+        B = self.B([(2.0, 2.05, 1.95, 2.0, 1), (1.85, 1.9, 1.8, 1.85, 1)])
+        self.assertEqual(CB.exit_sim(B, 0, 2.0, 1.9, P0, "tp", None)[:2], (1.85, "sl"))  # 시가가 손절 아래 -> 시가
+
+    def test_trail(self):
+        B = self.B([(2.0, 2.25, 1.98, 2.2, 1), (2.2, 2.5, 2.2, 2.45, 1), (2.45, 2.46, 2.3, 2.35, 1)])
+        X, why, _ = CB.exit_sim(B, 0, 2.0, 1.9, P0, "trail", None)                 # 최고 2.5 -> -5% = 2.375
+        self.assertEqual(why, "rev")
+        self.assertAlmostEqual(X, 2.375)
+
+
+# ───────── 모의 (vw_live CZPaper · VWLive.cz_*) ─────────
+# 급등일 D: 전전날 종가 1.60 -> 09:30 1.80 에서 10:00 고점 3.00 (31분) -> 10:59 2.20 까지 밀림 (반값 2.30 아래) -> 오후 2.22~2.27 옆으로
+UP = [(1.79 + 1.2 * i / 30, 1.8 + 1.2 * i / 30, 1.78 if i == 0 else 1.77 + 1.2 * i / 30, 1.8 + 1.2 * i / 30, 1e5) for i in range(31)]
+DOWN = [(p + 0.01, p + 0.02, p - 0.02, p, 1e5) for p in np.linspace(2.95, 2.22, 59)]
+SIDE = (2.25, 2.27, 2.22, 2.25, 1e4)
+DD = m1(D, "09:30", UP + DOWN + [SIDE] * 300)
+# 오늘 T: 10:11 까지 옆으로 -> 10:12~10:14 거래량 2배 양봉 위쪽 마감 (신호) -> 10:15~10:20 상승 (+10% 닿음) -> 10:21~10:23 음봉
+TT = m1(T, "09:30", [SIDE] * 42
+        + [(2.23, 2.24, 2.22, 2.24, 2e4), (2.24, 2.27, 2.23, 2.26, 2e4), (2.26, 2.28, 2.25, 2.275, 2e4)]
+        + [(2.28, 2.35, 2.27, 2.34, 2e4), (2.34, 2.45, 2.33, 2.44, 2e4), (2.44, 2.53, 2.43, 2.52, 2e4)]
+        + [(2.52, 2.56, 2.50, 2.55, 2e4)] * 3
+        + [(2.55, 2.56, 2.48, 2.50, 2e4), (2.50, 2.51, 2.46, 2.47, 2e4), (2.47, 2.48, 2.44, 2.45, 2e4)])
+
+
+def quote_row(s, px, pc, vol, t=1):
+    return dict(symbol=s, regularMarketPrice=px, regularMarketPreviousClose=pc, regularMarketVolume=vol, regularMarketTime=t)
+
+
+QUOTES = [quote_row("ABC", 2.25, 1.6, 5e6),             # +40.6% · $11M -> 기억
+          quote_row("SMALL", 3.0, 2.0, 1e6),           # +50% 인데 거래대금 $3M
+          quote_row("OLD", 3.0, 2.0, 9e6, t=0),        # 다른 날 시세
+          quote_row("NOTUNI", 3.0, 2.0, 9e6),          # 보통주 목록 밖
+          quote_row("CHEAP", 0.8, 0.5, 9e7),           # $1 미만
+          quote_row("MILD", 2.4, 2.0, 9e6)]            # +20%
+UNI = {"ABC": {}, "SMALL": {}, "OLD": {}, "CHEAP": {}, "MILD": {}}
+
+
+class RealConfig(unittest.TestCase):
+    def test_cz_config(self):
+        """12/12 백테스트 (3분봉 20일 · 5분봉 41일) 로 고른 설정: 거래량 1.2배 · 매집/급등 시간 1배 · +10% 뒤 첫 음봉.
+        버전 = 가격 조건만 (기본 = 양봉·직전 종가 이상 / 매수세 = + 봉 위쪽 마감)"""
+        P = CV.cv_cfg(CFG)
+        c = CFG["cz"]
+        self.assertEqual((c["enabled"], c["title"]), (True, "🎯 C자리 +10"))
+        self.assertEqual((P["surge_min_pct"], P["retrace_pct"], P["bar_min"], P["vol_mult"], P["time_ratio_min"], P["exit"],
+                          P["arm_pct"], P["sl_buffer_pct"], P["max_risk_pct"], P["max_entries_per_ticker"]),
+                         (30.0, 50.0, 3, 1.2, 1.0, "red1", 10.0, 1.0, 10.0, 1))
+        self.assertEqual([(v["id"], v["pa"]) for v in c["variants"]], [("기본", "stop"), ("매수세", "buy")])
+
+    def test_memory_from_quotes(self):
+        ep = lambda x: pd.Timestamp(D).date() if x == 1 else pd.Timestamp("2026-11-30").date()
+        mem = CV.memory_from_quotes(QUOTES, UNI, pd.Timestamp(D).date(), CV.cv_cfg(CFG), ep)
+        self.assertEqual(list(mem), ["ABC"])
+        self.assertEqual(mem["ABC"], dict(pc=1.6, close=2.25, chg=40.6, dollar=2.25 * 5e6))
+
+
+class Flow(unittest.TestCase):
+    """VWLive 🎯: 장 전 어제 급등 검색·기억 -> 3분봉 마감마다 신호면 가상 매수 -> +10% 닿음 -> 3분봉 첫 음봉 청산"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.sent, self.logs, self.px = [], [], {}
+        self.now = None
+        self.L = VL.VWLive(CFG, check=True)                                        # check: A·⚡·실전 기록 안 씀
+        self.L.log = self.logs.append
+        self.cz = VL.CZPaper(CFG, log=self.logs.append, state_file=self.f("st.json"), trades_file=self.f("tr.jsonl"),
+                             signals_file=self.f("sg.jsonl"), sender=self.sent.append, memory_file=self.f("mem.json"))
+        self.cz.start_day(T)
+        self.L.cz = self.cz
+        self.L.uni = UNI
+        self.L.quote = lambda tks, W: {tk: (self.px[tk], "토스") for tk in tks if tk in self.px}
+        self.screens = []
+        test = self
+
+        class YF:
+            EquityQuery = staticmethod(lambda *a: a)
+
+            @staticmethod
+            def screen(q, **kw):
+                test.screens.append(q)
+                return dict(quotes=QUOTES)
+
+        class PB:
+            EXCHANGES = ("NMS",)
+            epoch_date = staticmethod(lambda x: pd.Timestamp(D).date() if x == 1 else pd.Timestamp("2026-11-30").date())
+            _yf = staticmethod(lambda: YF)
+
+            @staticmethod
+            def download(tks, **kw):
+                if kw.get("period") == "5d":                                       # 급등일 1분봉 (cz_prepare)
+                    return {tk: DD for tk in tks if tk == "ABC"}
+                return {tk: TT[TT.index <= test.now] for tk in tks if tk == "ABC"}   # 오늘 지금까지 (진행 중 봉 포함)
+        self.orig = VL._pb
+        VL._pb = lambda: PB
+
+    def tearDown(self):
+        VL._pb = self.orig
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def f(self, name):
+        return os.path.join(self.tmp, name)
+
+    def rows(self, name="tr.jsonl"):
+        if not os.path.exists(self.f(name)):
+            return []
+        with open(self.f(name), encoding="utf-8") as fh:
+            return [json.loads(x) for x in fh]
+
+    def prep(self, hhmm="09:22"):
+        self.now = at(T, hhmm)
+        self.L.cz_prepare(self.now, WT)
+
+    def step(self, hhmm, sec=7):
+        self.now = at(T, hhmm) + pd.Timedelta(seconds=sec)
+        self.L.cz_step(self.now, WT)
+
+    def buy(self):
+        self.prep()
+        self.px["ABC"] = 2.28
+        self.step("10:15")
+        return self.cz.open
+
+    def test_prepare_before_open_screens_and_remembers(self):
+        self.prep()
+        self.assertEqual(len(self.screens), 1)
+        m = self.cz.mem["ABC"]
+        self.assertEqual(list(self.cz.mem), ["ABC"])
+        i = m["info"]
+        self.assertEqual((i["S"], i["tS"], i["H"], i["tH"], i["Ts"]), (1.6, WD["open"], 3.0, at(D, "10:00"), 31.0))
+        self.assertEqual(m["post_d"].index[0], at(D, "10:03"))                    # 고점 봉 (10:00~10:02) 다음 3분봉부터
+        with open(self.f("mem.json"), encoding="utf-8") as fh:                     # 기억 파일 (재시작·다음날용)
+            self.assertEqual(list(json.load(fh)), [D])
+        self.assertEqual(self.sent, ["🧪 🎯 C자리 +10 · 오늘 감시 (어제 +30% 급등 1종목)\n"
+                                     "ABC +41% · 급등 $1.60→$3.00 (31분) · 반값 $2.30"])
+
+    def test_restart_uses_memory_file(self):
+        self.prep()
+        self.screens.clear()
+        cz2 = VL.CZPaper(CFG, log=self.logs.append, state_file=self.f("st.json"), trades_file=self.f("tr.jsonl"),
+                         signals_file=self.f("sg.jsonl"), sender=self.sent.append, memory_file=self.f("mem.json"))
+        cz2.start_day(T)
+        self.L.cz = cz2
+        self.L.cz_prepare(at(T, "11:00"), WT)                                      # 장 중 재시작: 검색 안 하고 파일, 알림 다시 안 보냄
+        self.assertEqual((self.screens, list(cz2.mem), cz2.mem_src, len(self.sent)), ([], ["ABC"], "기억 파일", 1))
+
+    def test_no_signal_before_volume_bar(self):
+        self.prep()
+        self.px["ABC"] = 2.25
+        for hh in ("09:57", "10:03", "10:12"):                                    # 옆으로 기는 봉 (거래량 그대로)
+            self.step(hh)
+        self.assertEqual((self.cz.open, self.rows("sg.jsonl")), ([], []))
+
+    def test_signal_buys_both_versions_one_message(self):
+        ps = self.buy()
+        self.assertEqual([p["v"] for p in ps], ["기본", "매수세"])
+        p = ps[0]
+        E = 2.28 * 1.002                                                             # 슬리피지 0.2% ($1~5)
+        self.assertAlmostEqual(p["E"], E)
+        self.assertEqual((p["SL"], p["TP"], p["armed"], p["t_in"]), (2.18, FC.round_near(E * 1.1), False, FC.iso(at(T, "10:15") + pd.Timedelta(seconds=7))))
+        f = p["feat"]
+        self.assertEqual((f["bar"], f["L"], f["M"], f["tL"], f["Ta"], f["volx"], f["close_pos"]),
+                         ("10:12", 2.2, 2.3, "12/01 10:57", 348.0, 2.0, 0.92))
+        m = FC.money
+        self.assertEqual(self.sent[-1], f"🧪 🎯 C자리 +10 · ABC 매수 {m(E)} (기본·매수세)\n"
+                                        f"손절 $2.18 ({(2.18 / E - 1) * 100:+.1f}%, 지지 $2.20 아래) · +10% {m(p['TP'])} 닿은 뒤 3분봉 첫 음봉에 청산\n"
+                                        f"어제 $1.60→$3.00 급등 (31분) · 반값 $2.30 · 매집 348분 (11.2배) · 거래량 2.0배")
+        (row,) = self.rows("sg.jsonl")
+        self.assertEqual((row["tk"], row["decide"]), ("ABC", {"기본": "매수", "매수세": "매수"}))
+
+    def test_one_entry_per_ticker(self):
+        self.buy()
+        post = pd.concat([self.cz.mem["ABC"]["post_d"], CV.to_bars(TT[TT.index < at(T, "10:15")], 3)])
+        self.assertEqual(self.cz.check_bar("ABC", post, WT, at(T, "10:12")), [])  # 같은 봉이 다시 와도 (재시작 등) 안 삼
+
+    def test_arm_then_first_red_bar_exits(self):
+        self.buy()
+        self.cz.bar_check(at(T, "10:18", 6), {"ABC": TT[TT.index < at(T, "10:18")]})   # 10:17 1분봉 고가 2.53 >= +10%
+        self.assertEqual([p["armed"] for p in self.cz.open], [True, True])
+        self.assertEqual(self.cz.open[0]["t_arm"], FC.iso(at(T, "10:17")))
+        self.px["ABC"] = 2.54
+        self.step("10:18")                                                         # 10:15 봉 양봉 -> 보유
+        self.step("10:21")                                                         # 10:18 봉 양봉 -> 보유
+        self.assertEqual(len(self.cz.open), 2)
+        self.px["ABC"] = 2.45
+        self.step("10:24")                                                         # 10:21 봉 음봉 -> 지금 가격으로 청산
+        self.assertEqual(self.cz.open, [])
+        rs = self.rows()
+        self.assertEqual([(r["v"], r["why"], r["X"]) for r in rs], [("기본", "tp", round(2.45 * 0.998, 6)), ("매수세", "tp", round(2.45 * 0.998, 6))])
+        self.assertTrue(self.sent[-1].startswith(f"🧪 🎯 C자리 +10 · ABC 익절 🟢 {rs[0]['ret']:+.1f}% (기본)"))
+
+    def test_red_bar_before_plus10_holds(self):
+        self.buy()
+        self.px["ABC"] = 2.45
+        self.step("10:24")                                                         # 음봉이어도 +10% 전이면 기다림
+        self.assertEqual(len(self.cz.open), 2)
+
+    def test_tick_arms_and_stops(self):
+        self.buy()
+        p = self.cz.open[0]
+        self.cz.tick(at(T, "10:16"), WT, lambda tks, W: {"ABC": (p["TP"], "토스")}, force=True)
+        self.assertEqual(([x["armed"] for x in self.cz.open], self.rows()), ([True, True], []))   # 닿기만 하고 청산 안 함
+        self.cz.tick(at(T, "10:30"), WT, lambda tks, W: {"ABC": (2.17, "토스")}, force=True)
+        self.assertEqual([r["why"] for r in self.rows()], ["sl", "sl"])          # 손절은 +10% 닿은 뒤에도 그대로
+
+    def test_stop_by_1m_low(self):
+        self.buy()
+        b = m1(T, "10:15", [(2.28, 2.30, 2.20, 2.25, 1e4), (2.25, 2.26, 2.15, 2.16, 1e4)])
+        self.cz.bar_check(at(T, "10:17", 6), {"ABC": b.iloc[:1]})                  # 진입한 분 봉은 안 봄
+        self.assertEqual(len(self.cz.open), 2)
+        self.cz.bar_check(at(T, "10:17", 6), {"ABC": b})
+        self.assertEqual([(r["why"], r["X"]) for r in self.rows()], [("sl", round(2.18 * 0.998, 6))] * 2)
+
+    def test_day_end(self):
+        self.buy()
+        self.cz.day_end(WT["flat"], WT, lambda tks, W: {"ABC": (2.30, "토스")})
+        self.assertEqual([r["why"] for r in self.rows()], ["flat", "flat"])
+        self.assertEqual(self.sent[-1].split("\n")[:4],
+                         ["🧪 🎯 C자리 +10 · 12/02 결과", "어제 +30% 급등 기억 1종목 (ABC)", "C자리 신호 1건 · 매수 1건", "[기본]"])
+
+    def test_day_end_quiet(self):
+        self.prep()
+        self.cz.day_end(WT["flat"], WT, lambda tks, W: {})
+        self.assertEqual(self.sent[-1].split("\n")[:3], ["🧪 🎯 C자리 +10 · 12/02 결과", "어제 +30% 급등 기억 1종목 (ABC)", "오늘 C자리 신호 없음"])
+
+    def test_papers_include_cz(self):
+        self.assertIn(self.cz, self.L.papers())
+
+
+if __name__ == "__main__":
+    unittest.main()
