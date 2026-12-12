@@ -15,7 +15,7 @@
     "buy_start_et / buy_end_et": "buy_*_kst 를 null 로 하면 쓰는 뉴욕 시각 (12/08 까지 09:51~15:00). 조기 폐장일은 마감 2분 전까지",
     "flatten_before_close_min": "마감 2분 전 (뉴욕 15:58) 남은 가상 포지션 정리 후 하루 요약",
     "fee_pct / slippage_tiers": "토스 수수료 편도 0.1%, 가격대별 슬리피지 (진입가 위로, 청산가 아래로 - 익절도 토스 조건주문처럼 시장가로 봄)",
-    "live (2026-12-11 사용자: 실전 매매를 Bull Flag → 모의 A 로, 익절 +4 로 올려서)": "A 신호 중 live 조건 (2.5σ · σ 2% 이상 = 모의 ③ 과 같음) 맞는 것을 실전 신호 파일 state/fl_signal_queue.jsonl 에 strategy=VW 로 씀 -> bot.py (서버 bot.env ACCEPT_STRATEGY=VW) 가 토스 시장가 자동매수 -> monitor.py 가 익절·손절·시간 청산. 실제 익절·손절·보유 시간은 서버 bot.env 의 TP_PCT=4 / SL_PCT=6 / MAX_HOLD_MIN=60 이 정함 (여기 tp_pct·sl_pct·hold_min 은 신호 알림 표시용 - 둘이 같아야 함, test_vw 가 확인). 모의 계좌 규칙 (동시 3·종목당 3번·-2%·3연패 쉼) 은 실전에 안 씀 - 실전은 bot.py·monitor.py 규칙 (동시 2종목 · 종목당 48% · 현금 4% · 하루 -4% · 같은 종목 재진입 허용). 백테스트 11/09~12/09 (22거래일, 실전 방식 48%x2·하루 -4%): +3/-6 122건 승률 68% -7.0% (체결 0.3% 불리 -19.2%) / +4/-6 113건 승률 62% +8.4% (불리 -1.2%), 앞 절반 -10.8% 뒤 +19.2%. 모의 A (variants ③) 는 +3/-6 그대로 비교용"
+    "live (2026-12-11 사용자: 실전 매매를 Bull Flag → 모의 A 로, 익절 +4 로 올려서)": "[2026-12-12 꺼짐 enabled false: 사용자 '실전 승률 최악 - 매매 시간이 백테스트보다 늦어 급등주에 불리, 전에 Bull Flag 로'. 12/11 실전 첫날 하루 -4% 정지 (NXL 등). 실전은 다시 Bull Flag (bf_config live_orders true). 모의 A 😊 반등 +3 은 그대로] A 신호 중 live 조건 (2.5σ · σ 2% 이상 = 모의 ③ 과 같음) 맞는 것을 실전 신호 파일 state/fl_signal_queue.jsonl 에 strategy=VW 로 씀 -> bot.py (서버 bot.env ACCEPT_STRATEGY=VW) 가 토스 시장가 자동매수 -> monitor.py 가 익절·손절·시간 청산. 실제 익절·손절·보유 시간은 서버 bot.env 의 TP_PCT=4 / SL_PCT=6 / MAX_HOLD_MIN=60 이 정함 (여기 tp_pct·sl_pct·hold_min 은 신호 알림 표시용 - 둘이 같아야 함, test_vw 가 확인). 모의 계좌 규칙 (동시 3·종목당 3번·-2%·3연패 쉼) 은 실전에 안 씀 - 실전은 bot.py·monitor.py 규칙 (동시 2종목 · 종목당 48% · 현금 4% · 하루 -4% · 같은 종목 재진입 허용). 백테스트 11/09~12/09 (22거래일, 실전 방식 48%x2·하루 -4%): +3/-6 122건 승률 68% -7.0% (체결 0.3% 불리 -19.2%) / +4/-6 113건 승률 62% +8.4% (불리 -1.2%), 앞 절반 -10.8% 뒤 +19.2%. 모의 A (variants ③) 는 +3/-6 그대로 비교용"
   },
   "pattern": {
     "sigma_k": 2.5,
@@ -52,7 +52,7 @@
     {"id": "③", "name": "σ 2% 이상만", "tp_pct": 3.0, "sl_pct": 6.0, "hold_min": 60, "filter": {"min_sigma_pct": 2.0}}
   ],
   "title": "😊 반등 +3",
-  "live": {"enabled": true, "strategy": "VW", "name": "😊 반등 +4", "tp_pct": 4.0, "sl_pct": 6.0, "hold_min": 60,
+  "live": {"enabled": false, "strategy": "VW", "name": "😊 반등 +4", "tp_pct": 4.0, "sl_pct": 6.0, "hold_min": 60,
            "filter": {"min_sigma_pct": 2.0}},
   "go": {
     "enabled": true,

@@ -326,7 +326,7 @@ class BullFlagPaper(Base):
         self.assertEqual([(v["id"], v["name"], v["tp_pct"], v["sl_pct"], v["filter"]) for v in r["variants"]],
                          [("기본", "기본", 5.0, 5.0, {})])
         self.assertEqual((LIVE_CFG["tp_pct"], LIVE_CFG["sl_pct"], LIVE_CFG["entry_mode"], LIVE_CFG["live_orders"]),
-                         (5.0, 5.0, "touch", False))
+                         (5.0, 5.0, "close", True))         # 12/12~ 다시 실전 (종가 확인)
 
     def test_buy_message(self):
         self.sig("KYNB", 2.00, "10:00")

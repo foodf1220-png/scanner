@@ -74,11 +74,14 @@ class Harness:
 class CloseEntry(Harness, unittest.TestCase):
     MODE = "close"                                                     # 종가 확인 방식 (12/03~12/09 실전, 되돌릴 때 대비)
 
-    def test_config_is_touch_mode(self):
-        """12/10 사용자 '돌파 순간 매수로 바꿔서 실전 매매 해보자'"""
-        self.assertEqual((CFG["entry_mode"], CFG["max_chase_pct"], CFG["tp_pct"], CFG["sl_pct"]), ("touch", 0.5, 5.0, 5.0))
-        self.assertEqual(CFG["close_chase_pct"], 1.5)                                  # close 로 되돌릴 때 값
-        self.assertIs(CFG["live_orders"], False)                                       # 12/11 사용자: 실전은 A (vw_live, VW)
+    def test_config_is_close_mode(self):
+        """12/12 사용자 '전에 Bull Flag 눌림 매수 +-5% 70/30 으로 전껄로' = 12/03~12/09 실전 (종가 확인). 12/10 touch, 12/11 A 는 끝"""
+        self.assertEqual((CFG["entry_mode"], CFG["close_chase_pct"], CFG["tp_pct"], CFG["sl_pct"], CFG["max_hold_min"]),
+                         ("close", 1.5, 5.0, 5.0, 0))
+        self.assertEqual(CFG["max_chase_pct"], 0.5)                                    # touch 로 바꿀 때 값
+        self.assertIs(CFG["live_orders"], True)                                        # 다시 실전 (bot.env ACCEPT_STRATEGY=BF)
+        self.assertEqual((CFG["position_pct"], CFG["max_positions"], CFG["max_total_pct"], CFG["min_cash_pct"],
+                          CFG["account_stop_pct"]), (70.0, 2, 100.0, 0.0, 4.0))          # 70/30, 하루 -4% 정지
         self.assertEqual((CFG["pb_min_bars"], CFG["pb_max_bars"]), (1, 5))
         self.assertEqual(FC.clk(W["buy_start"]), "09:30ET(23:30KST)")                # 한국 22:30 = 겨울엔 개장 전 -> 개장부터
         self.assertEqual(FC.clk(W["buy_end"]), "15:00ET(05:00KST)")                  # 12/09 사용자: 22:30~05:00
@@ -152,7 +155,8 @@ class CloseEntry(Harness, unittest.TestCase):
 
 
 class TouchEntry(Harness, unittest.TestCase):
-    """실전 설정 그대로 (touch): 기준가를 넘는 순간 그 가격으로 매수, 기준가 +0.5% 넘으면 추격 안 함"""
+    """touch (12/10 하루 실전): 기준가를 넘는 순간 그 가격으로 매수, 기준가 +0.5% 넘으면 추격 안 함. 12/12~ 실전은 close"""
+    MODE = "touch"
 
     def test_buys_at_touch(self):
         self.poll("10:00:10", 1.999)
@@ -196,12 +200,14 @@ def bars_1m(brk_vol=200.0, base_vol=1000.0, brk="10:00", start="09:30", end="15:
 
 
 class Routing(Harness, unittest.TestCase):
-    """12/11 사용자 '실전은 A형으로만, Bull Flag 는 모의로': live_orders false 면 Bull Flag 신호는 실전 신호 파일에 아예 안 씀"""
+    """live_orders false 면 Bull Flag 신호는 실전 신호 파일에 아예 안 씀 (12/11 '실전은 A형으로만' 때). 12/12~ 다시 true"""
 
     def lines(self, path):
         return [json.loads(x) for x in open(path, encoding="utf-8")] if os.path.exists(path) else []
 
     def test_bf_goes_to_paper_file_only(self):
+        self.assertIs(self.bot.is_live(), True)                         # 12/12~ 실전 설정
+        self.bot.c = dict(self.bot.c, live_orders=False)
         self.assertIs(self.bot.is_live(), False)
         self.bot.emit("KYNB", R(), 2.005, at("10:00:12"), src="토스", W=W)
         self.assertEqual(self.lines(BL.QUEUE), [])
@@ -223,6 +229,7 @@ class VolShadow(unittest.TestCase):
         self.sent = []
         self.bot.paper_send = lambda text, log=None: self.sent.append(text)   # 🧪 모의 텔레그램 대신
         self.bot.c = dict(self.bot.c, entry_mode="close")              # buy() = 종가 확인 흐름. touch 는 test_touch_* 에서
+        self.bot.c = dict(self.bot.c, live_orders=False)               # 12/11 모의 흐름 기준 (🧪 요약). 실전 흐름은 '되돌리면' 부분
         self.bot.research = None
         self.bot.toss = FakeToss()
         self.logs = []
@@ -341,7 +348,7 @@ class VolShadow(unittest.TestCase):
         self.assertEqual((self.lines(BL.QUEUE), self.sent), ([], []))
 
     def touch_buy(self):
-        self.bot.c = dict(CFG)                                         # 실전 설정 (touch)
+        self.bot.c = dict(CFG, entry_mode="touch", live_orders=False)  # touch (12/10 하루 실전) · 12/11 모의 흐름 기준
         self.bot.toss.prices["KYNB"] = 2.005
         self.bot.hot(at("10:00:12"), W)
 

@@ -25,7 +25,8 @@ FOUR = [                                       # 처음 4버전 - 여러 버전 
     {"id": "③", "name": "σ 2% 이상만", "tp_pct": 6.0, "sl_pct": 6.0, "hold_min": 60, "filter": {"min_sigma_pct": 2.0}},
     {"id": "④", "name": "3σ", "tp_pct": 6.0, "sl_pct": 6.0, "hold_min": 60, "sigma_k": 3.0},
 ]
-CFG4 = dict(CFG, research=dict(CFG["research"], variants=FOUR))
+CFG4 = dict(CFG, research=dict(CFG["research"], variants=FOUR),
+            live=dict(CFG["live"], enabled=True))   # 실전 A 흐름 시험은 켜고 (12/12~ 실제 설정은 꺼짐 - RealConfig.test_live_config)
 D0 = "2026-11-30"
 W = FC.day_windows(pd.Timestamp(D0).date(), CFG)
 V1 = dict(tp_pct=6.0, sl_pct=6.0, hold_min=60)
@@ -171,10 +172,11 @@ class Core(unittest.TestCase):
                           A["loss_streak"], A["rest_min"]), (10000, 1000, 3, 3, 2.0, 3, 30))
 
     def test_live_config(self):
-        """12/11 사용자: 실전 = A, 익절 +4. 서버 bot.env 도 ACCEPT_STRATEGY=VW · TP_PCT=4 · SL_PCT=6 · MAX_HOLD_MIN=60 (같아야 함)"""
+        """12/11 사용자: 실전 = A, 익절 +4 (bot.env ACCEPT_STRATEGY=VW · TP_PCT=4 · SL_PCT=6 · MAX_HOLD_MIN=60).
+        12/12 사용자 '전에 Bull Flag 로' -> enabled false (실전 신호 안 냄, 모의 A 는 그대로). 다시 켜면 bot.env 도 VW 값으로"""
         L = CFG["live"]
         self.assertEqual((L["enabled"], L["strategy"], L["name"], L["tp_pct"], L["sl_pct"], L["hold_min"], VC.sigma_of(L, P),
-                          L["filter"]), (True, "VW", "😊 반등 +4", 4.0, 6.0, 60, 2.5, {"min_sigma_pct": 2.0}))
+                          L["filter"]), (False, "VW", "😊 반등 +4", 4.0, 6.0, 60, 2.5, {"min_sigma_pct": 2.0}))
         self.assertEqual(VL.QUEUE, os.path.join(FC.STATE_DIR, "fl_signal_queue.jsonl"))
 
     def test_name_shows_tp(self):

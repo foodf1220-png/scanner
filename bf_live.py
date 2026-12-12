@@ -11,7 +11,8 @@ bf_live.py - Bull Flag V2 실시간 신호 (서버 bf-live.service, 평일 뉴�
                 현재가 > 9EMA > VWAP, 진입가 entry_price_ranges (예 $1~3, $10~20), 신규 매수 시간 안, 깃대마다 1번
   -> state/fl_signal_queue.jsonl 에 strategy=BF 로 기록 -> 토스 자동매수 봇(bot.py)이 자동 승인
   -> monitor.py 가 즉시 시장가 매수, 손절·익절 조건주문, 60분 지나면·전량 청산 시각에 청산
-  ※ 2026-12-11~ 사용자: '실전은 A형으로만, Bull Flag 는 모의로'. bf_config live_orders false 면 BF 신호를 실전 신호 파일에
+  ※ 2026-12-12~ 사용자 '전에 Bull Flag 눌림 매수 +-5% 70/30 으로': 다시 실전 (live_orders true, 종가 확인 close, 70/30).
+  ※ 2026-12-11 사용자: '실전은 A형으로만, Bull Flag 는 모의로'. bf_config live_orders false 면 BF 신호를 실전 신호 파일에
     안 쓰고 state/bf_signals.jsonl 에만 (주문 없음) -> 🧪 🚩 깃발 +5 = Bull Flag 모의 (research: 기본 +5/-5) 와
     거래량 기록만. 장 마감 요약도 🧪 모의 텔레그램으로. 실전은 😊 반등 +4 (A 바닥 반등, vw_live.py, strategy=VW)
 [모의] paper_price_ranges (예 $10~20) 돌파는 strategy=BF_PAPER 로만 기록 (bot.py 가 받지 않음 = 주문 없음).
