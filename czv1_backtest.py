@@ -127,20 +127,28 @@ def signals(prep, P):
 
 
 def exit_sim(B, k1, E, SL, P, kind, ema):
-    """봉 k1 시가 E 매수 -> (청산가, 이유, 청산 시각)"""
+    """봉 k1 시가 E 매수 -> (청산가, 이유, 청산 시각).
+    arm_within_min (0 = 끔, 12/12 밤 시험): 진입 뒤 그 분이 지나도록 +arm_within_pct (없으면 arm_pct) 에 한 번도 못 닿았으면
+    그 시각 뒤 첫 봉 시가에 정리 ('time')"""
     o, h, l, c, t = B["o"], B["h"], B["l"], B["c"], B["t"]
     n = len(t)
     arm = E * (1 + P["arm_pct"] / 100)
     tr = P["trail_pct"] / 100
-    armed, peak = False, E
+    lim = float(P.get("arm_within_min") or 0)
+    need = E * (1 + float(P.get("arm_within_pct") or P["arm_pct"]) / 100)
+    armed, peak, reached = False, E, False
     nxt = lambda j: (o[j + 1], t[j + 1]) if j + 1 < n else (c[j], t[j] + pd.Timedelta(minutes=P["bar_min"]))
     for j in range(k1, n):
+        if lim and not reached and j > k1 and (t[j] - t[k1]).total_seconds() / 60 >= lim:
+            return o[j], "time", t[j]
         if j > k1 and o[j] <= SL:
             return o[j], "sl", t[j]
         if armed and kind == "trail" and o[j] <= peak * (1 - tr):
             return o[j], "rev", t[j]
         if l[j] <= SL and not (armed and kind == "trail" and peak * (1 - tr) >= SL):
             return SL, "sl", t[j]
+        if h[j] >= need:
+            reached = True
         if not armed:
             if h[j] >= arm:
                 if kind == "tp":

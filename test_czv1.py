@@ -153,6 +153,16 @@ class Exits(unittest.TestCase):
         B = self.B([(2.0, 2.05, 1.95, 2.0, 1), (1.85, 1.9, 1.8, 1.85, 1)])
         self.assertEqual(CB.exit_sim(B, 0, 2.0, 1.9, P0, "tp", None)[:2], (1.85, "sl"))  # 시가가 손절 아래 -> 시가
 
+    def test_arm_within_time(self):
+        """시험 규칙: 진입 뒤 6분 (3분봉 2개) 안에 +10% 못 닿으면 그 뒤 첫 봉 시가에 정리. 닿았으면 계속 보유"""
+        B = self.B([(2.0, 2.1, 1.98, 2.08, 1), (2.08, 2.12, 2.0, 2.1, 1), (2.09, 2.15, 2.05, 2.1, 1), (2.1, 2.3, 2.1, 2.25, 1)])
+        P = dict(P0, arm_within_min=6)
+        self.assertEqual(CB.exit_sim(B, 0, 2.0, 1.9, P, "red1", None), (2.09, "time", at(T, "09:36")))
+        self.assertEqual(CB.exit_sim(B, 0, 2.0, 1.9, P0, "red1", None)[1], "flat")            # 기본 (끔) 은 그대로
+        self.assertEqual(CB.exit_sim(B, 0, 2.0, 1.9, dict(P, arm_within_pct=5), "red1", None)[1], "flat")   # +5% (2.10) 닿음 -> 보유
+        B = self.B([(2.0, 2.25, 1.98, 2.2, 1), (2.2, 2.3, 2.15, 2.28, 1), (2.28, 2.35, 2.25, 2.3, 1), (2.3, 2.32, 2.2, 2.22, 1)])
+        self.assertEqual(CB.exit_sim(B, 0, 2.0, 1.9, P, "red1", None)[:2], (2.22, "rev"))     # 봉 0 에 +10% -> 시간 규칙 없음
+
     def test_trail(self):
         B = self.B([(2.0, 2.25, 1.98, 2.2, 1), (2.2, 2.5, 2.2, 2.45, 1), (2.45, 2.46, 2.3, 2.35, 1)])
         X, why, _ = CB.exit_sim(B, 0, 2.0, 1.9, P0, "trail", None)                 # 최고 2.5 -> -5% = 2.375
