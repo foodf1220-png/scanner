@@ -192,7 +192,7 @@ QUOTES = [quote_row("ABC", 2.25, 1.6, 5e6),             # +40.6% · $11M -> 기�
           quote_row("SMALL", 3.0, 2.0, 1e6),           # +50% 인데 거래대금 $3M
           quote_row("OLD", 3.0, 2.0, 9e6, t=0),        # 다른 날 시세
           quote_row("NOTUNI", 3.0, 2.0, 9e6),          # 보통주 목록 밖
-          quote_row("CHEAP", 0.8, 0.5, 9e7),           # $1 미만 (+60% · $72M) -> 12/12 밤부터 기억 (가격 제한 없음)
+          quote_row("CHEAP", 0.8, 0.5, 9e7),           # $1 미만 (+60% · $72M) -> 안 기억 (12/12 밤 잠깐 전체 가격이었다가 다시 $1)
           quote_row("MILD", 2.4, 2.0, 9e6)]            # +20%
 UNI = {"ABC": {}, "SMALL": {}, "OLD": {}, "CHEAP": {}, "MILD": {}}
 
@@ -209,16 +209,15 @@ class RealConfig(unittest.TestCase):
                          (30.0, 50.0, 3, 1.2, 1.0, "red1", 10.0, 1.0, 10.0, 1))
         self.assertEqual([(v["id"], v["pa"], v.get("arm_within_min")) for v in c["variants"]],      # 12/12 밤 3시간 버전 2개 추가
                          [("기본", "stop", None), ("매수세", "buy", None), ("기본180", "stop", 180), ("매수세180", "buy", 180)])
-        self.assertEqual(P["min_price"], 0.0)                                      # 12/12 밤 '1$ 이상 말고 전체 금액대로'
+        self.assertEqual(P["min_price"], 1.0)                                      # 12/12 밤 전체 가격 -> '1달러 이상으로 바꿔줘'
 
     def test_memory_from_quotes(self):
         ep = lambda x: pd.Timestamp(D).date() if x == 1 else pd.Timestamp("2026-11-30").date()
         mem = CV.memory_from_quotes(QUOTES, UNI, pd.Timestamp(D).date(), CV.cv_cfg(CFG), ep)
-        self.assertEqual(sorted(mem), ["ABC", "CHEAP"])
+        self.assertEqual(list(mem), ["ABC"])
         self.assertEqual(mem["ABC"], dict(pc=1.6, close=2.25, chg=40.6, dollar=2.25 * 5e6))
-        self.assertEqual(mem["CHEAP"]["chg"], 60.0)
-        old = CV.memory_from_quotes(QUOTES, UNI, pd.Timestamp(D).date(), dict(CV.cv_cfg(CFG), min_price=1.0), ep)
-        self.assertEqual(list(old), ["ABC"])                                          # 예전 $1 기준이면 빠짐
+        allp = CV.memory_from_quotes(QUOTES, UNI, pd.Timestamp(D).date(), dict(CV.cv_cfg(CFG), min_price=0.0), ep)
+        self.assertEqual(sorted(allp), ["ABC", "CHEAP"])                              # 가격 제한 없으면 $1 미만도
 
 
 class Flow(unittest.TestCase):
