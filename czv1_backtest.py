@@ -4,7 +4,7 @@ czv1_backtest.py - C자리 V1.0 백테스트 (판단은 czv1_core 와 같은 함
   python czv1_backtest.py 2026-11-13 2026-12-11 [--send]
   python czv1_backtest.py 2026-10-15 2026-12-11 --5m        5분봉 40일 (진입 조건 확인용)
 
-[데이터] 거래일 T 마다: 전 거래일 D 에 종가 +30% · $1 · 거래대금 $5M 인 보통주 -> D·T 정규장 1분봉 (scalp_data/czv1 에 저장)
+[데이터] 거래일 T 마다: 전 거래일 D 에 종가 +30% · $min_price (12/12 밤~ 0 = 전체 가격대) · 거래대금 $5M 인 보통주 -> D·T 정규장 1분봉 (scalp_data/czv1 에 저장)
 [진입] czv1_core.entry_check 를 T 의 끝난 3분봉마다 -> 다음 봉 시가 (+ 가격대별 슬리피지), 종목당 하루 1번
 [청산] 봉 j 마다: 시가가 손절 아래면 시가 · 봉 안 손절 (같은 봉이면 손절 먼저) · +10% 닿으면 (tp 는 그 값에 익절)
        그 뒤 끝난 봉이 하락 전환이면 다음 봉 시가 (trail 은 봉 안 최고가 -5%) · 15:58 정리. 수수료 편도 0.1%
@@ -37,12 +37,14 @@ def prev_day(d, cfg):
 
 
 def load(days, cfg, P, interval="1m"):
-    """{T: dict(D, cands {종목: dict(pc, close, dollar)}, m1 {종목: D~T 분봉})}. interval 5m = 60일까지 (3분봉 대신 5분봉으로 확인용)"""
+    """{T: dict(D, cands {종목: dict(pc, close, dollar)}, m1 {종목: D~T 분봉}, minp)}. interval 5m = 60일까지 (3분봉 대신 5분봉으로 확인용).
+    저장본이 더 높은 가격 기준 (minp, 없으면 $1 = 12/12 처음 받은 것) 이면 후보를 다시 고르고 없는 종목 분봉만 더 받음"""
     import pullback as pb
     from scanner import load_universe
     os.makedirs(CACHE, exist_ok=True)
     fp = lambda T: os.path.join(CACHE, f"czv1_{T}.pkl" if interval == "1m" else f"czv1_{interval}_{T}.pkl")
-    need = [T for T in days if not os.path.exists(fp(T))]
+    have = {T: pd.read_pickle(fp(T)) for T in days if os.path.exists(fp(T))}
+    need = [T for T in days if T not in have or have[T].get("minp", 1.0) > P["min_price"]]
     if need:
         uni = sorted(load_universe())
         d0 = prev_day(prev_day(min(need), cfg), cfg)
@@ -62,11 +64,17 @@ def load(days, cfg, P, interval="1m"):
                 dol = c * float(df["Volume"].iat[i] or 0)
                 if CV.is_surge(c, pc, dol, P):
                     cands[tk] = dict(pc=pc, close=c, dollar=dol)
-            print(f"{T}: 전날 ({D}) +{P['surge_min_pct']:g}% 급등 {len(cands)}종목 {interval} 봉 받는 중", flush=True)
-            m1 = pb.download(sorted(cands), chunk=50, start=str(D), end=str(pd.Timestamp(T) + pd.Timedelta(days=1))[:10],
-                             interval=interval, prepost=False, quiet=True) if cands else {}
-            pd.to_pickle(dict(D=D, cands=cands, m1=m1), fp(T))
-    return {T: pd.read_pickle(fp(T)) for T in days}
+            m1 = dict((have.get(T) or {}).get("m1") or {})
+            new = sorted(set(cands) - set(m1))
+            print(f"{T}: 전날 ({D}) +{P['surge_min_pct']:g}% 급등 {len(cands)}종목 · {interval} 봉 새로 받음 {len(new)}종목", flush=True)
+            if new:
+                m1.update(pb.download(new, chunk=50, start=str(D), end=str(pd.Timestamp(T) + pd.Timedelta(days=1))[:10],
+                                      interval=interval, prepost=False, quiet=True))
+            pd.to_pickle(dict(D=D, cands=cands, m1=m1, minp=P["min_price"]), fp(T))
+    out = {T: pd.read_pickle(fp(T)) for T in days}
+    for x in out.values():                                           # 더 낮은 기준으로 받은 저장본이면 지금 기준으로 거름
+        x["cands"] = {tk: c for tk, c in x["cands"].items() if c["close"] >= P["min_price"]}
+    return out
 
 
 def prepare(T, x, cfg, P):
@@ -206,7 +214,7 @@ def main():
             ft = [trade(tk, k, prep[T], P, "prev_low", cfg) for T in days for tk, k in sig[T][1]]
             rows.append(dict(vol=vm, ratio=tr, pa="가격안오름", exit="prev_low", **stats(ft, days)))
     G = pd.DataFrame(rows)
-    out = os.path.join(CACHE, f"czv1_grid_{interval}.csv")
+    out = os.path.join(CACHE, f"czv1_grid_{interval}_p{P0['min_price']:g}.csv")
     G.to_csv(out, index=False, encoding="utf-8-sig")
     pd.set_option("display.width", 250)
     pd.set_option("display.max_rows", 400)
