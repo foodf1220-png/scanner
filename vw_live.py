@@ -31,6 +31,8 @@ vw_live.py - VWAP 2.5σ 양봉 모의매매 (서버 vw-paper.service, 평일 뉴
        monitor.py 가 실제 체결가로 손절 (지지 -1%, 최대 -10%) 토스 조건주문. 토스에 봉 API 가 없어서 '+10% 닿은 뒤 3분봉 첫 음봉'과
        '3시간 안에 +10% 못 가면 정리'는 이 프로그램이 야후 1분봉으로 보고 strategy=CZ_EXIT 를 씀 -> bot.py 가 표시 -> monitor.py 시장가 매도.
        +10% 기준은 신호 가격 (실제 체결가와 몇 센트 차이). 기록 state/cz1_live.json (재시작해도 이어서 추적)
+       감시 알림 (12/12 밤 사용자 '감시 종목 생기면 바로바로 알람'): strategy=NOTICE (src CZ) -> bot.py 가 🔴 실전 텔레그램.
+       👀 오늘 감시 = 장 전 기억 목록 (반값 · 지금 상태) 한 번, ⏳ 매집 구간 = 오늘 반값 아래로 처음 내려온 3분봉 (종목당 1번)
 [기록] A: state/vw_state.json (열린 가상 포지션·오늘 신호, 재시작해도 이어감), state/vw_trades.jsonl (끝난 거래 + 신호 특징),
        state/vw_signals.jsonl (모든 신호 특징·버전별 결정) / B: state/go_state.json, go_trades.jsonl, go_signals.jsonl
        / ⚡: state/rt_state.json, rt_trades.jsonl, rt_signals.jsonl / 🎯: state/cz1_state.json, cz1_trades.jsonl, cz1_signals.jsonl
@@ -730,6 +732,7 @@ class VWLive:
         czl = (cfg.get("cz") or {}).get("live") or {}
         self.cz_live = czl if (self.cz and czl.get("enabled")) else None   # 🔴 실전 C자리 (12/12 밤~)
         self.cz_live_file, self.cz_lv, self.cz_lv_day = CZ_LIVE_FILE, {}, None
+        self.cz_zone_seen = set()                                           # ⏳ 매집 구간 알림 보냈거나 장 전부터 구간 안인 종목
         self.live = cfg["live"] if (cfg.get("live") or {}).get("enabled") else None   # 실전 A (12/11~)
         self.queue = QUEUE
         self.kmin = min([self.P["sigma_k"]] + [VC.sigma_of(v, self.P) for v in self.paper.variants]
@@ -835,7 +838,7 @@ class VWLive:
 
     def cz_live_load(self, day):
         """오늘 실전 신호 낸 종목 (재시작해도 같은 종목 다시 안 사고, 청산 추적 이어감)"""
-        self.cz_lv_day, self.cz_lv = str(day), {}
+        self.cz_lv_day, self.cz_lv, self.cz_zone_seen = str(day), {}, set()
         try:
             with open(self.cz_live_file, encoding="utf-8") as f:
                 d = json.load(f) or {}
@@ -843,6 +846,7 @@ class VWLive:
             return
         if d.get("day") == str(day):
             self.cz_lv = d.get("pos") or {}
+            self.cz_zone_seen = set(d.get("zone") or [])
 
     def cz_live_save(self):
         if self.check:
@@ -850,8 +854,60 @@ class VWLive:
         os.makedirs(os.path.dirname(self.cz_live_file), exist_ok=True)
         tmp = self.cz_live_file + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(dict(day=self.cz_lv_day, pos=self.cz_lv), f, ensure_ascii=False)
+            json.dump(dict(day=self.cz_lv_day, pos=self.cz_lv, zone=sorted(self.cz_zone_seen)), f, ensure_ascii=False)
         os.replace(tmp, self.cz_live_file)
+
+    def notice(self, src, kind, tk, text, now):
+        """🔴 실전 텔레그램 알림 (감시·매수 대기) -> 신호 파일 strategy=NOTICE, bot.py 가 보냄 (받는 전략만)"""
+        self.log(f"🔴 [알림] {text.splitlines()[0]}")
+        self.queue_write(dict(strategy="NOTICE", src=src, kind=kind, tk=tk, t_detect=iso(now), text=text))
+
+    def cz_zone_state(self, tk, post):
+        """(지지 저점 L, 반값 M, 깨진 이유) - 고점 뒤 3분봉 전체로 (모의·백테스트와 같은 Zone)"""
+        m, P = self.cz.mem[tk], self.cz.P
+        if post is None or not len(post):
+            return None, CV.half(m["info"], P), None
+        z = CV.run_zone(CV.arrays(post), m["info"], P)
+        return z.L, z.M, z.dead
+
+    def cz_buy_hours(self, W):
+        return f"한국 {W['buy_start'].tz_convert(KST_S):%H:%M}~{W['buy_end'].tz_convert(KST_S):%H:%M}"
+
+    def cz_watch_notice(self, now, W):
+        """👀 장 전 한 번: 오늘 C자리 감시 목록 (어제 급등 · 반값 · 지금 매집 구간인지). 이미 구간 안인 종목은 ⏳ 알림 안 함"""
+        cz, P = self.cz, self.cz.P
+        if not cz.mem:
+            return self.notice("CZ", "watch", "-", f"👀 🎯 C자리 오늘 감시 없음\n어제 +{P['surge_min_pct']:g}% 넘게 급등한 종목 중 "
+                                                   f"조건 (${P['min_price']:g} 이상 · 거래대금 ${P['surge_min_dollar'] / 1e6:g}M) 맞는 게 없어요", now)
+        rows, alive = [], 0
+        for tk, m in sorted(cz.mem.items(), key=lambda a: -a[1]["dollar"]):
+            L, M, dead = self.cz_zone_state(tk, m["post_d"])
+            if dead:
+                st = f"감시 끝 ({dead.split(' (')[0]})"
+            elif L is not None and L <= M:
+                st, alive = f"이미 매집 구간 (지지 {money(L)})", alive + 1
+                self.cz_zone_seen.add(tk)
+            else:
+                st, alive = "아직 반값 위", alive + 1
+            rows.append(f"• <b>{tk}</b> 어제 +{m['chg']:.0f}% · 반값 {money(M)} · {st}")
+        self.cz_live_save()
+        self.notice("CZ", "watch", ",".join(cz.mem), f"👀 🎯 C자리 오늘 감시 {alive}종목 (어제 +{P['surge_min_pct']:g}% 급등)\n"
+                    + "\n".join(rows) + f"\n반값 아래에서 거래량 {P['vol_mult']:g}배 양봉 나오면 매수 ({self.cz_buy_hours(W)})", now)
+
+    def cz_zone_notice(self, tk, post, now, W):
+        """⏳ 오늘 3분봉으로 반값 아래에 처음 들어온 종목 (패턴 살아 있음) - 종목당 하루 1번"""
+        if tk in self.cz_zone_seen:
+            return
+        L, M, dead = self.cz_zone_state(tk, post)
+        if dead or L is None or L > M:
+            return
+        self.cz_zone_seen.add(tk)
+        self.cz_live_save()
+        m, P = self.cz.mem[tk], self.cz.P
+        self.notice("CZ", "zone", tk, f"⏳ 🎯 C자리 매집 구간 · <b>{tk}</b> {money(float(post['Close'].iat[-1]))}\n"
+                                      f"어제 +{m['chg']:.0f}% 급등의 반값 {money(M)} 아래로 내려옴 · 지지 {money(L)}\n"
+                                      f"지지 안 깨고 {m['info']['Ts']:.0f}분 넘게 버틴 뒤 거래량 {P['vol_mult']:g}배 양봉 나오면 매수 "
+                                      f"(손절 지지 -{P['sl_buffer_pct']:g}%)", now)
 
     def cz_live_signal(self, tk, f, px, src, now):
         """실전 버전 (cz.live.variant) 이 사는 봉 -> strategy=CZ 한 줄 (종목당 하루 한 번). 손절은 monitor.py 가 실제 체결가로
@@ -1063,6 +1119,11 @@ class VWLive:
                  + ", ".join(f"{tk} +{m['chg']:.0f}%" for tk, m in cz.mem.items()))
         if now < W["open"]:                                                 # 재시작 때는 다시 안 보냄
             cz.send(cz.watch_text())
+            if self.cz_live:                                                # 🔴 실전 텔레그램 감시 목록 (12/12 밤~)
+                try:
+                    self.cz_watch_notice(now, W)
+                except Exception as e:
+                    self.log(f"🔴 [실전 C자리] 감시 목록 알림 오류: {type(e).__name__}: {e}")
 
     def cz_step(self, now, W):
         """3분봉 마감마다 (bar_grace 초 뒤): 감시 종목 오늘 1분봉 -> 3분봉 -> 보유 청산 (음봉) -> 신호면 가상 매수"""
@@ -1091,6 +1152,11 @@ class VWLive:
             return
         lv = self.cz_live_variant()
         for tk in tks:
+            if self.cz_live:                                                # ⏳ 오늘 처음 반값 아래 (🔴 알림, 종목당 1번)
+                try:
+                    self.cz_zone_notice(tk, bars3[tk], now, W)
+                except Exception as e:
+                    self.log(f"🔴 [실전 C자리] {tk} 매집 구간 알림 오류: {type(e).__name__}: {e}")
             hits = cz.check_bar(tk, bars3[tk], W, t_bar)
             if hits:
                 q = self.quote([tk], W)

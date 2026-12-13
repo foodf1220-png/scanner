@@ -432,11 +432,39 @@ class LiveCZ(unittest.TestCase):
     +10% 닿은 뒤 3분봉 첫 음봉 / 3시간 안에 +10% 못 감 -> CZ_EXIT (bot.py -> monitor.py 시장가 매도). 임시 신호 파일만 씀"""
     setUp, tearDown, f, prep, step, buy = Flow.setUp, Flow.tearDown, Flow.f, Flow.prep, Flow.step, Flow.buy
 
-    def q(self):
+    def q(self, notice=False):
+        """신호 파일 줄 (기본 = 매매 신호·청산 요청, notice=True = 감시 알림만)"""
         if not os.path.exists(self.f("q.jsonl")):
             return []
         with open(self.f("q.jsonl"), encoding="utf-8") as fh:
-            return [json.loads(x) for x in fh]
+            return [r for r in map(json.loads, fh) if (r["strategy"] == "NOTICE") == notice]
+
+    def test_watch_list_notice_before_open(self):
+        """12/12 밤 '감시 종목 생기면 바로바로 알람': 장 전 감시 목록 한 번 (🔴). ABC 는 어제 이미 반값 아래 -> ⏳ 따로 안 보냄"""
+        self.L.check = False
+        self.prep()
+        (n,) = self.q(notice=True)
+        self.assertEqual((n["src"], n["kind"], n["tk"]), ("CZ", "watch", "ABC"))
+        self.assertEqual(n["text"], "👀 🎯 C자리 오늘 감시 1종목 (어제 +30% 급등)\n"
+                                    "• <b>ABC</b> 어제 +41% · 반값 $2.30 · 이미 매집 구간 (지지 $2.20)\n"
+                                    "반값 아래에서 거래량 1.2배 양봉 나오면 매수 (한국 23:30~05:00)")
+        self.assertEqual(self.live()["zone"], ["ABC"])
+        self.px["ABC"] = 2.25
+        self.step("10:03")
+        self.assertEqual(len(self.q(notice=True)), 1)
+
+    def test_zone_notice_once(self):
+        self.L.check = False
+        self.prep()
+        self.L.cz_zone_seen.clear()
+        post = self.cz.mem["ABC"]["post_d"]
+        self.L.cz_zone_notice("ABC", post.iloc[:3], at(T, "10:03", 6), WT)   # 아직 반값 위 -> 없음
+        self.L.cz_zone_notice("ABC", post, at(T, "10:03", 6), WT)
+        self.L.cz_zone_notice("ABC", post, at(T, "10:06", 6), WT)
+        ns = self.q(notice=True)[1:]
+        self.assertEqual([(n["kind"], n["tk"]) for n in ns], [("zone", "ABC")])
+        self.assertEqual(ns[0]["text"], "⏳ 🎯 C자리 매집 구간 · <b>ABC</b> $2.25\n어제 +41% 급등의 반값 $2.30 아래로 내려옴 · 지지 $2.20\n"
+                                        "지지 안 깨고 31분 넘게 버틴 뒤 거래량 1.2배 양봉 나오면 매수 (손절 지지 -3%)")
 
     def live(self):
         with open(self.f("live.json"), encoding="utf-8") as fh:

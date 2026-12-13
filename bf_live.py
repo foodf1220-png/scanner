@@ -26,6 +26,10 @@ bf_live.py - Bull Flag V2 실시간 신호 (서버 bf-live.service, 평일 뉴�
        2026-12-10~: 🔥 실전매매 공격형 = 실전 신호만 (price_ranges []) 익절 +15 / 손절 -4, 알림은 익절·손절·승률만
        2026-12-11~: 🚩 Bull Flag (모의) = 기본 +5/-5 (12/10 까지 실전 설정) + 공격형 +15/-4, 짧은 알림
        2026-12-11 오후~: 공격형 뺌 (사용자 '모의 매매에서 빼줘') -> 기본 +5/-5 하나만
+[감시 알림] 2026-12-12 밤 사용자 '장시작하고 C자리든 Bull Flag든 감시 종목 생기면 바로바로 알람': 실전일 때 (live_orders)
+       신호 파일에 strategy=NOTICE (src BF) -> bot.py 가 🔴 실전 텔레그램으로. 👀 감시 추가 = 검색에서 새로 들어온 종목 중
+       지금 가격이 실전 진입가 범위 (예 $1~3, $10~20) 인 것만, 검색 한 번에 한 메시지. ⏳ 매수 대기 = 깃발이 완성돼 기준가가
+       정해진 순간 (기준가가 실전 범위, 깃대마다 1번, 신규 매수 시간 안)
 [실행] python bf_live.py          실시간 (서비스)
        python bf_live.py --check  최근 장으로 한 번 검색만 (신호 안 씀)
 """
@@ -42,7 +46,7 @@ import pandas as pd
 import bf_core as BC
 import fl_core as FC
 from bf_research import Research, send_paper
-from fl_core import KST_S, MIN, clk, day_windows, iso, now_et, regular_1m, round_near
+from fl_core import KST_S, MIN, clk, day_windows, iso, money, now_et, regular_1m, round_near
 from toss_quote import TossQuote
 
 QUEUE = os.path.join(FC.STATE_DIR, "fl_signal_queue.jsonl")
@@ -92,6 +96,8 @@ class BFLive:
         self._qqq = None                                               # (받은 시각, QQQ 정규장 1분봉) - 연구판 시장 필터
         self.vol_pend = []                                             # 거래량 기록: 돌파봉 거래량을 아직 안 잰 실전 신호
         self.paper_send = send_paper                                   # 🧪 모의 텔레그램 (실전 아닐 때 장 마감 요약)
+        self.queue = QUEUE
+        self.watch_noticed, self.ready_noticed = set(), set()          # 🔴 감시 알림 보낸 종목 / 깃대 (12/12 밤~)
 
     @staticmethod
     def rng_text(rs):
@@ -160,7 +166,7 @@ class BFLive:
             self.log(f"전 종목 검색 실패 ({type(e).__name__}) - 기존 후보로 계속")
             return
         d = W["open"].date()
-        found = []
+        found, px_now = [], {}
         for x in quotes:
             s = x.get("symbol")
             if s not in self.uni or pb.epoch_date(x.get("regularMarketTime")) != d:
@@ -168,11 +174,16 @@ class BFLive:
             hi, lo, pc = x.get("regularMarketDayHigh"), x.get("regularMarketDayLow"), x.get("regularMarketPreviousClose")
             if hi and lo and pc and hi >= pc * (1 + cfg["min_change_pct"] / 100) and hi >= cfg["min_price"] and lo <= cfg["max_price"]:
                 found.append((s, pc))
+                px_now[s] = x.get("regularMarketPrice")
         new = [(s, pc) for s, pc in found if s not in self.cands]
         if not new:
             return
         self.fetch_floats([s for s, _ in new])
         keep = [(s, pc) for s, pc in new if (self.float_of(s) or 9e18) < cfg["max_float"]]
+        try:
+            self.watch_notice([(s, pc, px_now.get(s)) for s, pc in keep], now)
+        except Exception as e:
+            self.log(f"감시 알림 오류 (매매와 무관): {type(e).__name__}: {e}")
         for s, _ in new:
             if (self.float_of(s) or 9e18) >= cfg["max_float"]:
                 self.cands[s] = None                       # 유통주식 초과·정보 없음: 다시 보지 않음 (정보 생기면 다음 날)
@@ -226,15 +237,57 @@ class BFLive:
             ready[tk] = dict(P, key=key, ema=float(F["ema"].iat[-1]), vwap=float(F["vwap"].iat[-1]),
                              dollar=float((done["Close"] * done["Volume"]).sum()),
                              chg=float(F["chg"].iat[-1]), rvol=float(F["rvol"].iat[-1]) if F["rvol"].iat[-1] == F["rvol"].iat[-1] else None,
-                             t_start=iso(F.index[P["si"]]))
+                             t_start=iso(F.index[P["si"]]), last=float(done["Close"].iat[-1]))
         if set(ready) != set(self.ready):
             self.log(f"매수 대기(READY) {len(ready)}: " + ", ".join(f"{tk} 기준가 ${r['trigger']:.4g}" for tk, r in ready.items()))
         self.ready = ready
+        try:
+            self.ready_notice(ready, now, W)
+        except Exception as e:
+            self.log(f"매수 대기 알림 오류 (매매와 무관): {type(e).__name__}: {e}")
         if self.vol_pend:
             try:
                 self.vol_check(data, now, W)
             except Exception as e:
                 self.log(f"[거래량 기록] 오류 (매매와 무관): {type(e).__name__}: {e}")
+
+    # ───────── 🔴 감시 알림 (12/12 밤~) ─────────
+    def notice(self, kind, tk, text, now):
+        """실전 텔레그램 알림 한 줄 -> 신호 파일 strategy=NOTICE (bot.py 가 보냄). 모의·점검 모드면 로그만"""
+        self.log(f"🔴 [알림] {text.splitlines()[0]}")
+        if self.check or not self.is_live():
+            return
+        os.makedirs(os.path.dirname(self.queue), exist_ok=True)
+        with open(self.queue, "a", encoding="utf-8") as f:
+            f.write(json.dumps(dict(strategy="NOTICE", src="BF", kind=kind, tk=tk, t_detect=iso(now), text=text),
+                               ensure_ascii=False) + "\n")
+
+    def watch_notice(self, rows, now):
+        """👀 감시 추가: 이번 검색에 새로 들어온 종목 [(종목, 전일 종가, 현재가)] 중 지금 가격이 실전 진입가 범위인 것만 한 메시지"""
+        rows = [(s, pc, px) for s, pc, px in rows if px and self.in_live(px) and s not in self.watch_noticed]
+        if not rows:
+            return
+        self.watch_noticed.update(s for s, _, _ in rows)
+        lines = [f"• <b>{s}</b> {money(px)} · 오늘 {(px / pc - 1) * 100:+.0f}%" for s, pc, px in rows]
+        self.notice("watch", ",".join(s for s, _, _ in rows),
+                    f"👀 🚩 깃발 감시 +{len(rows)} (오늘 {len(self.watch_noticed)}종목)\n" + "\n".join(lines)
+                    + "\n깃대 +5% → 1~5봉 눌림 → 기준가 돌파하면 매수", now)
+
+    def ready_notice(self, ready, now, W):
+        """⏳ 매수 대기: 깃발이 완성돼 기준가가 정해진 순간 (기준가가 실전 범위, 깃대마다 1번, 신규 매수 시간 안)"""
+        if not (W["buy_start"] <= now <= W["buy_end"]):
+            return
+        close = self.c.get("entry_mode", "touch") == "close"
+        for tk, r in ready.items():
+            T = float(r["trigger"])
+            if r["key"] in self.ready_noticed or not any(a * 0.99 <= T < b for a, b in self.ranges):
+                continue
+            self.ready_noticed.add(r["key"])
+            how = (f"1분봉이 기준가 위에서 끝나면 매수 (+{float(self.c.get('close_chase_pct', 1.5)):g}% 넘게 뛰면 안 삼)" if close
+                   else f"기준가 넘는 순간 매수 (+{float(self.c['max_chase_pct']):g}% 넘게 뛰면 안 삼)")
+            self.notice("ready", tk, f"⏳ 🚩 깃발 매수 대기 · <b>{tk}</b> 기준가 {money(T)}\n"
+                                     f"지금 {money(r['last'])} · 깃대 +{(r['high'] / r['start'] - 1) * 100:.1f}% · 눌림 {len(r['pb'])}봉"
+                                     f" · 오늘 {r['chg']:+.0f}%\n{how}", now)
 
     def vol_cfg(self):
         vs = dict(enabled=False, min_ratio=0.4, lookback=20, min_prev=5)

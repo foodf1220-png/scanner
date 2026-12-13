@@ -601,7 +601,7 @@ def handle_pending(token, symbol, pos):
     update_position(symbol, expect="PENDING", **upd)
     log(f"{symbol} 체결 완료 {filled:g}주 @ ${buy_price:.4f}")
     send_message(pos["chat_id"], fill_text(symbol, E, filled, int(pos.get("order_qty") or 0), int(pos.get("first_qty") or 0),
-                                           lv, upd["filled_at"], cz_plan(pos)))
+                                           lv, upd["filled_at"], cz_plan(pos), pos.get("source")))
     manage_open(token, symbol, dict(pos, **upd))
 
 
@@ -619,23 +619,35 @@ def pct1(E, px):
     return f"{(px / E - 1) * 100:+.1f}%" if E else ""
 
 
-def fill_text(symbol, E, qty, ordered, first_qty, lv, filled_at, cz=None):
-    """체결 알림 두 줄 (12/11 가독성): 체결가·수량·금액 / 익절·손절가 · 언제 청산되는지
-    C자리 (cz = plan): 손절 · +10% 뒤 3분봉 첫 음봉 · N시간 안에 못 가면 정리"""
+STRAT_TAG = {"BF": "🚩 깃발", "CZ": "🎯 C자리", "VW": "😊 반등"}       # 12/12 밤: 실전 두 전략 - 체결·결과 알림에 어느 전략인지
+
+
+def tag(pos):
+    t = STRAT_TAG.get((pos or {}).get("source"))
+    return f"{t} · " if t else ""
+
+
+def fill_text(symbol, E, qty, ordered, first_qty, lv, filled_at, cz=None, src=None):
+    """체결 알림 (12/11 가독성): 체결가·수량·금액 / 익절·손절가 · 언제 청산되는지. src = 전략 (BF/CZ) 이면 제목에 이름
+    C자리 (cz = plan, 12/12 밤 세 줄): 손절 · +10% 가격 닿고 3분봉 첫 음봉에 익절 / N시간 정리 · 전량 청산 시각"""
     note = [f"주문 {ordered}주 중 일부"] if ordered and qty < ordered else []
     if first_qty and ordered and ordered < first_qty:
         note.append(f"예수금 한도로 {first_qty}주 → {ordered}주")
-    lines = [f"✅ {b(symbol)} 매수 체결 ${fmt_px(E)} × {qty:g}주 (${E * qty:,.2f})" + (f" ({', '.join(note)})" if note else "")]
+    lines = [f"✅ {tag({'source': src})}{b(symbol)} 매수 체결 ${fmt_px(E)} × {qty:g}주 (${E * qty:,.2f})"
+             + (f" ({', '.join(note)})" if note else "")]
+    flat = flatten_time(datetime.now(ET))
     if cz:
         lim, arm = float(cz.get("arm_within_min") or 0), float(cz.get("arm_pct") or 10)
-        ex = ([f"손절 ${fmt_px(lv[0])} ({pct1(E, lv[0])})"] if lv else []) + [f"+{arm:g}% 뒤 3분봉 첫 음봉"]
+        lines.append(" · ".join(([f"손절 ${fmt_px(lv[0])} ({pct1(E, lv[0])})"] if lv else [])
+                                + [f"+{arm:g}% ${fmt_px(round_near(E * (1 + arm / 100)))} 닿고 3분봉 첫 음봉에 익절"]))
+        ex = []
         if lim:
             dead = datetime.fromisoformat(filled_at) + timedelta(minutes=lim)
             ex.append(f"{dead.astimezone(KST):%H:%M} 까지 +{float(cz.get('need_pct') or arm):g}% 못 가면 정리")
-    else:
-        ex = [f"익절 ${fmt_px(lv[1])} ({pct1(E, lv[1])}) · 손절 ${fmt_px(lv[0])} ({pct1(E, lv[0])})"] if lv else []
-    flat = flatten_time(datetime.now(ET))
-    dead = datetime.fromisoformat(filled_at) + timedelta(minutes=MAX_HOLD_MIN) if MAX_HOLD_MIN and not cz else None
+        ex.append(f"늦어도 {flat.astimezone(KST):%H:%M} 전량 청산")
+        return "\n".join(lines + [" · ".join(ex)])
+    ex = [f"익절 ${fmt_px(lv[1])} ({pct1(E, lv[1])}) · 손절 ${fmt_px(lv[0])} ({pct1(E, lv[0])})"] if lv else []
+    dead = datetime.fromisoformat(filled_at) + timedelta(minutes=MAX_HOLD_MIN) if MAX_HOLD_MIN else None
     ex.append(f"{dead.astimezone(KST):%H:%M} 시간 청산" if dead and dead < flat else f"{flat.astimezone(KST):%H:%M} 전량 청산")
     if BE_TRIGGER_PCT < 100:
         ex.append(f"+{BE_TRIGGER_PCT:g}% 가면 본전 손절")
@@ -659,10 +671,10 @@ def exit_report(symbol, pos, px, kind, how):
     if E and px:
         pnl = (px - E) * q
         dot = "🟢" if pnl > 0 else "🔴" if pnl < 0 else "⚪"
-        lines = [f"{dot} <b>{html.escape(label)}</b> · {b(symbol)} <b>{pct1(E, px)}</b> ({usd(pnl)})",
+        lines = [f"{dot} <b>{html.escape(label)}</b> · {tag(pos)}{b(symbol)} <b>{pct1(E, px)}</b> ({usd(pnl)})",
                  f"${fmt_px(E)} → ${fmt_px(px)} · {q:g}주{held}"]
     else:
-        lines = [f"⚪ <b>{html.escape(label)}</b> · {b(symbol)}", f"${fmt_px(E)} · {q:g}주{held} · 매도가 확인 실패 - 토스 앱 확인"]
+        lines = [f"⚪ <b>{html.escape(label)}</b> · {tag(pos)}{b(symbol)}", f"${fmt_px(E)} · {q:g}주{held} · 매도가 확인 실패 - 토스 앱 확인"]
     if kind == "other":                                            # 이유가 따로 있는 청산만 (익절·손절·시간·마감은 제목으로 충분)
         lines.append(html.escape(how))
     if d and d.get("start_eq"):

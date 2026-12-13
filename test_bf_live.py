@@ -217,6 +217,42 @@ class Routing(Harness, unittest.TestCase):
         self.assertEqual([x["tk"] for x in self.lines(BL.QUEUE)], ["ABCD"])
 
 
+class Notices(Harness, unittest.TestCase):
+    """12/12 밤 사용자 '장시작하고 Bull Flag 감시 종목 생기면 바로바로 알람': 신호 파일 strategy=NOTICE -> bot.py 🔴"""
+
+    def notes(self):
+        return [json.loads(x) for x in open(BL.QUEUE, encoding="utf-8")] if os.path.exists(BL.QUEUE) else []
+
+    def test_watch_notice_live_price_range_only(self):
+        rows = [("AAA", 2.0, 2.5), ("BBB", 4.0, 5.0), ("CCC", 10.0, 12.0), ("DDD", 1.0, None)]
+        self.bot.watch_notice(rows, at("09:33:13"))
+        (n,) = self.notes()
+        self.assertEqual((n["strategy"], n["src"], n["kind"], n["tk"]), ("NOTICE", "BF", "watch", "AAA,CCC"))
+        self.assertEqual(n["text"], "👀 🚩 깃발 감시 +2 (오늘 2종목)\n• <b>AAA</b> $2.50 · 오늘 +25%\n• <b>CCC</b> $12.00 · 오늘 +20%\n"
+                                    "깃대 +5% → 1~5봉 눌림 → 기준가 돌파하면 매수")
+        self.bot.watch_notice([("AAA", 2.0, 2.6), ("BBB", 4.0, 5.0)], at("09:35:13"))   # 이미 알린 종목·범위 밖만 -> 안 보냄
+        self.assertEqual(len(self.notes()), 1)
+
+    def test_ready_notice_once_per_pole(self):
+        ready = {"KYNB": dict(R(2.0, "k1"), last=1.98), "HIGH": dict(R(5.0, "k9"), last=4.9)}
+        self.bot.ready_notice(ready, at("09:29:05"), W)                   # 신규 매수 시간 전
+        self.assertEqual(self.notes(), [])
+        self.bot.ready_notice(ready, at("10:00:05"), W)
+        self.bot.ready_notice(ready, at("10:01:05"), W)                   # 같은 깃대 -> 한 번만, $5 는 실전 범위 밖
+        self.bot.ready_notice({"KYNB": dict(R(2.1, "k2"), last=2.05)}, at("10:20:05"), W)   # 새 깃대
+        ns = self.notes()
+        self.assertEqual([(n["kind"], n["tk"]) for n in ns], [("ready", "KYNB"), ("ready", "KYNB")])
+        self.assertEqual(ns[0]["text"], "⏳ 🚩 깃발 매수 대기 · <b>KYNB</b> 기준가 $2.00\n지금 $1.98 · 깃대 +13.3% · 눌림 2봉 · 오늘 +20%\n"
+                                        "1분봉이 기준가 위에서 끝나면 매수 (+1.5% 넘게 뛰면 안 삼)")
+
+    def test_no_notice_when_not_live(self):
+        self.bot.c = dict(self.bot.c, live_orders=False)
+        self.bot.watch_notice([("AAA", 2.0, 2.5)], at("09:33:13"))
+        self.bot.ready_notice({"KYNB": dict(R(), last=1.98)}, at("10:00:05"), W)
+        self.assertEqual(self.notes(), [])
+        self.assertTrue(any("🔴 [알림]" in x for x in self.logs))          # 로그엔 남김
+
+
 class VolShadow(unittest.TestCase):
     """2026-12-10 사용자 '2번 = 기록만': 실전 신호의 돌파봉 거래량 배수 기록 (매매 판단은 안 바뀜)"""
 

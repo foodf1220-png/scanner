@@ -6,7 +6,9 @@ bot.py - 토스 자동매수 봇 (실전 신호 → 자동 승인 → monitor.py
   1. 신호 프로그램이 매수 신호를 낼 때마다 state/fl_signal_queue.jsonl 에 한 줄 기록
      2026-12-11~ 실전 = 😊 반등 +4 (A 바닥 반등, vw_live.py, strategy=VW, bot.env ACCEPT_STRATEGY=VW). Bull Flag 는 모의로 감 (이 파일에 안 씀)
      2026-12-12~ 🚩 깃발 +5 (bf_live.py, strategy=BF). 12/12 밤~ 🎯 C자리 +10 도 같이 (vw_live.py, strategy=CZ, ACCEPT_STRATEGY=BF,CZ,
-     종목당 20% · 최대 5종목). C자리 청산 요청 strategy=CZ_EXIT (+10% 뒤 3분봉 음봉 · 3시간) -> 그 포지션에 close_req 표시 -> monitor.py 매도
+     종목당 25% · 최대 4종목). C자리 청산 요청 strategy=CZ_EXIT (+10% 뒤 3분봉 음봉 · 3시간) -> 그 포지션에 close_req 표시 -> monitor.py 매도
+     감시 알림 strategy=NOTICE (src BF/CZ, 받는 전략만): 👀 감시 추가 · ⏳ 매수 대기 문구를 그대로 실전 텔레그램에
+     알림 (12/12 밤 가독성): 신호 카드 (제목 · 이유 · 익절/손절 계획) + 자동 매수 한 줄 -> ✅ 체결 -> 결과
      알림 (12/11 가독성): 신호 두 줄 (전략 · 종목 가격 · 시각 / 이유) + 자동 매수 한 줄 (금액 · 비중 · 주수 · 자리)
   2. bot.py 가 새 줄을 읽음 (2분 넘게 지난 신호는 무시)
   3. 토스 API: 토큰 → 계좌 → 달러 예수금 (+ 현재가) 조회 (toss_api_docs.md 규격)
@@ -57,6 +59,7 @@ STRATEGY_NAME  = {"BF": "🚩 깃발", "FL": "FL", "VW": "😊 반등", "CZ": "�
 CZ_ARM_PCT     = os.environ.get("CZ_ARM_PCT", "10")                 # C자리: +10% 닿은 뒤 3분봉 첫 음봉 (vw_live 가 판단)
 CZ_SL_BUFFER_PCT = os.environ.get("CZ_SL_BUFFER_PCT", "3")          # C자리 손절 = 지지 -3% (12/12 밤 -1 -> -3, 알림 문구용. 실제 값은 신호 plan)
 CZ_EXIT_MAX_AGE_SEC = 1800        # C자리 청산 요청은 30분 지난 것까지 처리 (봇 재시작 때 밀린 요청)
+NOTICE_MAX_AGE_SEC = 600          # 감시 알림은 10분 지난 건 안 보냄 (봇 재시작 때 밀린 알림)
 MONITOR_LOG    = os.environ.get("MONITOR_LOG", "/home/ubuntu/monitor.log")
 
 MAX_POSITIONS      = int(os.environ.get("MAX_POSITIONS", "3"))
@@ -256,17 +259,37 @@ def strategy_line():
     return "\n".join("실전 " + p for p in parts)
 
 
+def pct_plan(px):
+    """깃발·반등 (bot.env pct 모드 = monitor.py 가 실제로 거는 값): 익절 +5% ($) · 손절 -5% ($) · 최대 N분. 가격은 신호가 기준 (실제는 체결가)"""
+    tp, sl = os.environ.get("TP_PCT"), os.environ.get("SL_PCT")
+    if os.environ.get("EXIT_MODE", "fl").lower() != "pct" or not tp or not sl:
+        return "익절·손절은 체결 후 알림"
+    tp, sl, hold = float(tp), float(sl), float(os.environ.get("MAX_HOLD_MIN") or 0)
+    return (f"익절 +{tp:g}% {money(px * (1 + tp / 100))} · 손절 -{sl:g}% {money(px * (1 - sl / 100))}"
+            + (f" · 최대 {hold:g}분" if hold else ""))
+
+
 def signal_text(s):
-    """신호 두 줄 (12/11 가독성): 전략 · 종목 가격 · 한국 시각 / 왜 샀는지. 익절·손절가는 체결 알림(monitor.py)에"""
-    strat = strat_name(s.get("strategy", "FL"))
-    lines = [f"{strat} · <b>{html.escape(s['tk'])}</b> {money(s['px'])} · {ts(s['t_detect']).astimezone(KST):%H:%M}"]
+    """매수 신호 카드 (12/12 밤 사용자 '신호알람도 가독성 좋게 실전 매매'): 제목 (전략 매수 신호 · 종목 가격 · 한국 시각) /
+    왜 샀는지 / 어떻게 팔지. 자동 매수 결과 한 줄은 auto_approve 가 아래에 붙임. 실제 익절·손절가는 체결 알림(monitor.py)"""
+    strat, px = strat_name(s.get("strategy", "FL")), float(s["px"])
+    lines = [f"{strat} 매수 신호 · <b>{html.escape(s['tk'])}</b> {money(px)} · 한국 {ts(s['t_detect']).astimezone(KST):%H:%M}"]
     if s.get("strategy") == "CZ":                            # 🎯 C자리 (vw_live.py, 12/12 밤~)
-        lines.append(f"어제 +{s.get('chg_d') or 0:.0f}% 급등 반값 {money(s['M'])} 아래 매집 · 거래량 {s.get('volx') or 0:.1f}배 · "
-                     f"손절 약 {money(s['SL'])} (지지 {money(s['L'])} -{float((s.get('plan') or {}).get('sl_buffer_pct', CZ_SL_BUFFER_PCT)):g}%)")
+        p = s.get("plan") or {}
+        arm, lim = float(p.get("arm_pct") or CZ_ARM_PCT), float(p.get("arm_within_min") or 0)
+        lines.append(f"어제 +{s.get('chg_d') or 0:.0f}% 급등 → 반값 {money(s['M'])} 아래 매집 · 거래량 {s.get('volx') or 0:.1f}배")
+        lines.append(f"손절 약 {money(s['SL'])} ({(float(s['SL']) / px - 1) * 100:+.1f}%, 지지 {money(s['L'])} "
+                     f"-{float(p.get('sl_buffer_pct', CZ_SL_BUFFER_PCT)):g}%) · +{arm:g}% {money(px * (1 + arm / 100))} 닿고 3분봉 첫 음봉에 익절")
+        if lim:
+            lines.append(f"{lim / 60:g}시간 안에 +{float(p.get('need_pct') or arm):g}% 못 가면 정리")
     elif s.get("dist_sigma") is not None:                    # 😊 반등 (vw_live.py A)
         lines.append(f"VWAP 아래 {s['dist_sigma']:.1f}σ 반등 · 갭 +{s.get('gap') or 0:.0f}%")
+        lines.append(pct_plan(px))
     elif s.get("trigger"):                                   # 🚩 깃발 = Bull Flag (bf_live.py)
-        lines.append(f"기준가 {money(s['trigger'])} 돌파 · 깃대 +{s.get('pole_pct', 0):.1f}% · 눌림 {s.get('pb_bars', 0)}봉")
+        brk = f"기준가 {money(s['trigger'])} 돌파" + (f" (1분봉 {money(s['close_px'])} 마감 확인)" if s.get("close_px") else "")
+        lines.append(f"{brk} · 깃대 +{s.get('pole_pct', 0):.1f}% · 눌림 {s.get('pb_bars', 0)}봉"
+                     + (f" · 오늘 +{s['chg']:.0f}%" if s.get("chg") else ""))
+        lines.append(pct_plan(px))
     return "\n".join(lines)
 
 
@@ -364,6 +387,12 @@ def on_signal(state, s):
         if (now_utc() - ts(s["t_detect"])).total_seconds() < 6 * 3600:
             send_message(TG_CHAT, s.get("text") or "📝 모의 결과 (내용 없음)")
             log(f"모의 결과 알림 보냄 ({s.get('day')})")
+        return
+    if s.get("strategy") == "NOTICE":                        # 감시 알림 (12/12 밤~: 👀 감시 추가 · ⏳ 매수 대기 - bf_live·vw_live 가 문구까지 씀)
+        age = (now_utc() - ts(s["t_detect"])).total_seconds()
+        if s.get("src") in ACCEPT and age <= NOTICE_MAX_AGE_SEC and s.get("text"):
+            send_message(TG_CHAT, s["text"])
+            log(f"감시 알림 보냄 ({s.get('src')} {s.get('kind')} {s.get('tk')})")
         return
     if s.get("strategy") == "CZ_EXIT":                       # C자리 청산 요청 (vw_live: +10% 뒤 3분봉 음봉 · 3시간)
         if "CZ" in ACCEPT:

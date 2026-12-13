@@ -283,9 +283,14 @@ class BotText(unittest.TestCase):
                     gap=31.2, vwap=2.62, sigma_pct=2.5, dist_sigma=2.6, chg=25.0, rvol=None, block=None)
 
     def test_signal_text(self):
-        self.assertEqual(self.B.signal_text(self.vw()), "😊 반등 +4 · <b>CODX</b> $2.45 · 00:30\nVWAP 아래 2.6σ 반등 · 갭 +31%")
-        bf = dict(strategy="BF", tk="MOBX", px=2.2, t_detect=self.vw()["t_detect"], trigger=2.19, pole_pct=6.5, pb_bars=1, L=2.1)
-        self.assertEqual(self.B.signal_text(bf), "🚩 깃발 · <b>MOBX</b> $2.20 · 00:30\n기준가 $2.19 돌파 · 깃대 +6.5% · 눌림 1봉")
+        """12/12 밤 '신호알람도 가독성 좋게': 제목 (전략 매수 신호 · 종목 가격 · 한국 시각) / 이유 / 익절·손절 계획"""
+        self.assertEqual(self.B.signal_text(self.vw()), "😊 반등 +4 매수 신호 · <b>CODX</b> $2.45 · 한국 00:30\nVWAP 아래 2.6σ 반등 · 갭 +31%\n"
+                                                        "익절 +4% $2.55 · 손절 -6% $2.30 · 최대 60분")
+        bf = dict(strategy="BF", tk="MOBX", px=2.2, t_detect=self.vw()["t_detect"], trigger=2.19, pole_pct=6.5, pb_bars=1, L=2.1,
+                  close_px=2.21, chg=34.2)
+        self.assertEqual(self.B.signal_text(bf), "🚩 깃발 매수 신호 · <b>MOBX</b> $2.20 · 한국 00:30\n"
+                                                 "기준가 $2.19 돌파 (1분봉 $2.21 마감 확인) · 깃대 +6.5% · 눌림 1봉 · 오늘 +34%\n"
+                                                 "익절 +4% $2.29 · 손절 -6% $2.07 · 최대 60분")
         self.assertEqual(self.B.strategy_line(), "실전 😊 반등 +4 · 익절 +4% / 손절 -6% · 최대 60분")
 
     def test_auto_approve_one_line(self):
@@ -295,7 +300,7 @@ class BotText(unittest.TestCase):
         self.B.auto_approve(st, "1", 99)
         text, buttons = self.edits[-1]
         amount = round(3445.35 * 0.48, 2)
-        self.assertEqual(text, "😊 반등 +4 · <b>CODX</b> $2.45 · 00:30\nVWAP 아래 2.6σ 반등 · 갭 +31%\n"
+        self.assertEqual(text, self.B.signal_text(self.vw()) + "\n"
                                f"🤖 자동 매수 <b>${amount:,.2f}</b> (계좌 48%) · 약 {int(amount // 2.45)}주 · 1/2종목")
         self.assertEqual(buttons, [[{"text": "❌ 승인 취소", "callback_data": "cancel:CODX"}]])
         self.assertEqual(store.load_positions()["CODX"]["status"], "APPROVED")
@@ -381,8 +386,21 @@ class CZLive(unittest.TestCase):
         self.assertEqual(self.B.strategy_line(), "실전 🚩 깃발 +5 · 익절 +5% / 손절 -5%\n실전 🎯 C자리 +10 · 손절 지지 -3% (최대 -10%) · "
                                                  "+10% 뒤 3분봉 첫 음봉 · 3시간 안에 못 가면 정리")
         s = self.sig()
-        self.assertEqual(self.B.signal_text(s).split("\n")[1], "어제 +41% 급등 반값 $2.50 아래 매집 · 거래량 2.0배 · 손절 약 $2.21 (지지 $2.20 -3%)")
+        self.assertEqual(self.B.signal_text(s).split("\n")[1:], ["어제 +41% 급등 → 반값 $2.50 아래 매집 · 거래량 2.0배",
+                                                                 "손절 약 $2.21 (-9.8%, 지지 $2.20 -3%) · +10% $2.70 닿고 3분봉 첫 음봉에 익절",
+                                                                 "3시간 안에 +10% 못 가면 정리"])
+        self.assertTrue(self.B.signal_text(s).startswith("🎯 C자리 +10 매수 신호 · <b>CODX</b> $2.45 · 한국 "))
         self.assertEqual(self.M.exit_label("acct"), "계좌 -5% 청산")
+
+    def test_notice_relayed_for_live_strategies_only(self):
+        """감시 알림 (bf_live·vw_live 가 strategy=NOTICE 로 쓴 문구) -> 받는 전략 (BF,CZ) 이고 10분 안 된 것만 🔴 텔레그램"""
+        t = self.sig()["t_detect"]
+        for src in ("CZ", "BF", "VW"):
+            self.B.on_signal({"signals": {}}, dict(strategy="NOTICE", src=src, kind="zone", tk="ABC", t_detect=t, text=f"⏳ {src}"))
+        self.B.on_signal({"signals": {}}, dict(strategy="NOTICE", src="CZ", kind="zone", tk="ABC", t_detect=self.sig(age_sec=700)["t_detect"],
+                                               text="⏳ 늦음"))
+        self.assertEqual(self.sent, ["⏳ CZ", "⏳ BF"])
+        self.assertEqual(store.load_positions(), {})                             # 주문과 무관
 
     def test_auto_approve_25pct_and_plan(self):
         urllib.request.urlopen = FakeToss(5000.0, 2.45).urlopen
@@ -445,9 +463,9 @@ class CZLive(unittest.TestCase):
         self.assertEqual((p["status"], p["SL"], p["TP"]), ("OPEN", 2.21, None))
         dead = M.datetime.fromisoformat(p["filled_at"]) + M.timedelta(minutes=180)
         flat = now + M.timedelta(minutes=400)
-        self.assertEqual(self.sent[-1], "✅ <b>CODX</b> 매수 체결 $2.46 × 400주 ($984.00)\n"
-                                        f"손절 $2.21 (-10.2%) · +10% 뒤 3분봉 첫 음봉 · {dead.astimezone(M.KST):%H:%M} 까지 +10% 못 가면 정리"
-                                        f" · {flat.astimezone(M.KST):%H:%M} 전량 청산")
+        self.assertEqual(self.sent[-1], "✅ 🎯 C자리 · <b>CODX</b> 매수 체결 $2.46 × 400주 ($984.00)\n"
+                                        "손절 $2.21 (-10.2%) · +10% $2.71 닿고 3분봉 첫 음봉에 익절\n"
+                                        f"{dead.astimezone(M.KST):%H:%M} 까지 +10% 못 가면 정리 · 늦어도 {flat.astimezone(M.KST):%H:%M} 전량 청산")
 
     def open_pos(self, **kw):
         store.save_positions({"CODX": dict(dict(status="OPEN", chat_id="1", account_seq="ACC", buy_price=2.46, quantity=400, base_qty=0,
@@ -480,7 +498,7 @@ class CZLive(unittest.TestCase):
         T.qty = 0                                                                 # 매도 체결
         M.handle_closing(M.toss_get_token(), "CODX", p)
         self.assertEqual(store.load_positions(), {})
-        self.assertTrue(self.sent[-1].startswith("🟢 <b>3분봉 음봉 청산</b> · <b>CODX</b> <b>+10.2%</b> (+$100.00)"), self.sent[-1])
+        self.assertTrue(self.sent[-1].startswith("🟢 <b>3분봉 음봉 청산</b> · 🎯 C자리 · <b>CODX</b> <b>+10.2%</b> (+$100.00)"), self.sent[-1])
 
     def test_time_close_label(self):
         self.assertEqual(self.M.exit_label("cz_time"), "시간 정리 (+10% 못 감)")
@@ -491,7 +509,7 @@ class CZLive(unittest.TestCase):
         M = self.M
         M.manage_open(M.toss_get_token(), "CODX", self.open_pos(sl_id="C9"))   # C9 = not-found (실행됨)
         self.assertEqual(store.load_positions(), {})
-        self.assertTrue(self.sent[-1].startswith("🔴 <b>손절</b> · <b>CODX</b> <b>-10.2%</b>"), self.sent[-1])
+        self.assertTrue(self.sent[-1].startswith("🔴 <b>손절</b> · 🎯 C자리 · <b>CODX</b> <b>-10.2%</b>"), self.sent[-1])
 
 
 if __name__ == "__main__":
