@@ -37,14 +37,16 @@ def prev_day(d, cfg):
 
 
 def load(days, cfg, P, interval="1m"):
-    """{T: dict(D, cands {종목: dict(pc, close, dollar)}, m1 {종목: D~T 분봉}, minp)}. interval 5m = 60일까지 (3분봉 대신 5분봉으로 확인용).
-    저장본이 더 높은 가격 기준 (minp, 없으면 $1 = 12/12 처음 받은 것) 이면 후보를 다시 고르고 없는 종목 분봉만 더 받음"""
+    """{T: dict(D, cands {종목: dict(pc, close, dollar)}, m1 {종목: D~T 분봉}, minp, minsurge)}. interval 5m = 60일까지 (3분봉 대신 5분봉으로 확인용).
+    저장본이 더 높은 가격 기준 (minp, 없으면 $1 = 12/12 처음 받은 것) 이나 더 높은 급등 기준 (minsurge, 없으면 +30%) 이면
+    후보를 다시 고르고 없는 종목 분봉만 더 받음 (야후 1분봉은 최근 30일, 5분봉은 60일까지라 오래된 날 새 종목은 못 받을 수 있음)"""
     import pullback as pb
     from scanner import load_universe
     os.makedirs(CACHE, exist_ok=True)
     fp = lambda T: os.path.join(CACHE, f"czv1_{T}.pkl" if interval == "1m" else f"czv1_{interval}_{T}.pkl")
     have = {T: pd.read_pickle(fp(T)) for T in days if os.path.exists(fp(T))}
-    need = [T for T in days if T not in have or have[T].get("minp", 1.0) > P["min_price"]]
+    need = [T for T in days if T not in have or have[T].get("minp", 1.0) > P["min_price"]
+            or have[T].get("minsurge", 30.0) > P["surge_min_pct"]]
     if need:
         uni = sorted(load_universe())
         d0 = prev_day(prev_day(min(need), cfg), cfg)
@@ -70,10 +72,11 @@ def load(days, cfg, P, interval="1m"):
             if new:
                 m1.update(pb.download(new, chunk=50, start=str(D), end=str(pd.Timestamp(T) + pd.Timedelta(days=1))[:10],
                                       interval=interval, prepost=False, quiet=True))
-            pd.to_pickle(dict(D=D, cands=cands, m1=m1, minp=P["min_price"]), fp(T))
+            pd.to_pickle(dict(D=D, cands=cands, m1=m1, minp=P["min_price"], minsurge=P["surge_min_pct"]), fp(T))
     out = {T: pd.read_pickle(fp(T)) for T in days}
     for x in out.values():                                           # 더 낮은 기준으로 받은 저장본이면 지금 기준으로 거름
-        x["cands"] = {tk: c for tk, c in x["cands"].items() if c["close"] >= P["min_price"]}
+        x["cands"] = {tk: c for tk, c in x["cands"].items()
+                      if c["close"] >= P["min_price"] and c["close"] >= c["pc"] * (1 + P["surge_min_pct"] / 100)}
     return out
 
 
