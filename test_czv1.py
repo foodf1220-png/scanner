@@ -130,6 +130,45 @@ class Core(unittest.TestCase):
         self.assertAlmostEqual(CV.stop_of(3.0, 2.4, P0), 2.7)                      # 너무 멀면 체결가 -10%
 
 
+# 오늘 프리장: 04:00 2.10 에서 시작 -> 04:03 고점 3.00 -> 04:04 2.40 까지 밀림 -> 2.42~2.47 옆으로 (전날 종가 2.00, +50%)
+PRE_ROWS = [(2.1, 2.2, 2.05, 2.15, 0), (2.15, 2.2, 2.1, 2.2, 0), (2.2, 2.3, 2.15, 2.25, 0), (2.2, 3.0, 2.2, 2.9, 0),
+            (2.9, 2.9, 2.4, 2.45, 0)] + [(2.45, 2.47, 2.42, 2.44, 0)] * 325
+PRE_M1 = m1(T, "04:00", PRE_ROWS)
+
+
+class PreMarket(unittest.TestCase):
+    """12/13 사용자 '프리장에서 급등하고 내려오는 얘들도 감시': 오늘 프리장 고가 기준 급등폭 -> 같은 C자리 판단"""
+
+    def test_premarket_1m_only_premarket(self):
+        raw = pd.concat([PRE_M1, m1(T, "09:30", [(2.44, 2.46, 2.43, 2.44, 1e4)] * 3)])
+        pre = CV.premarket_1m(raw, WT)
+        self.assertEqual((len(pre), pre.index[0], pre.index[-1]), (330, at(T, "04:00"), at(T, "09:29")))
+
+    def test_pre_surge_info(self):
+        a = CV.pre_surge_info(PRE_M1, 2.0, WT, 30.0)                                # 프리장 첫 가격부터 전날 종가 위 -> S = 전날 종가
+        self.assertEqual((a["S"], a["tS"], a["H"], a["tH"], a["Ts"], a["pre"], a["d_close"]),
+                         (2.0, at(T, "04:00"), 3.0, at(T, "04:03"), 4.0, True, WT["open"]))
+        self.assertEqual(CV.half(a, P0), 2.5)
+        b = CV.pre_surge_info(PRE_M1, 2.2, WT, 30.0)                                # 고점 전 프리장 저가 2.05 가 더 낮음
+        self.assertEqual((b["S"], b["tS"]), (2.05, at(T, "04:00")))
+        self.assertIsNone(CV.pre_surge_info(PRE_M1, 2.5, WT, 30.0))                 # 3.00 < 2.50 x 1.3
+        self.assertIsNone(CV.pre_surge_info(PRE_M1.iloc[:0], 2.0, WT, 30.0))
+        post = CV.pre_post_bars(PRE_M1, a, P0)
+        self.assertEqual((post.index[0], float(post["Volume"].sum()), float(post["Low"].min())), (at(T, "04:06"), 0.0, 2.42))
+
+    def test_volume_from_regular_bars_only(self):
+        """프리장 거래량 0 -> 거래량 평균 10봉이 다 정규장 봉일 때부터 (3분봉 10:00 봉)"""
+        info = CV.pre_surge_info(PRE_M1, 2.0, WT, 30.0)
+        flat, pre_flat, spike = (2.44, 2.46, 2.43, 2.44, 1000), (2.45, 2.47, 2.42, 2.44, 0), (2.44, 2.49, 2.43, 2.48, 3000)
+        B = post_bars([pre_flat] * 10 + [flat] * 5 + [spike], start=(T, "09:00"))   # 09:45 봉: 평균 10봉 중 5봉이 프리장
+        z = run_zone(B, info)
+        self.assertEqual(CV.entry_check(z, 15, B, B["t"][15] + pd.Timedelta(minutes=3), WT, 1e6, P0), "정규장 봉 부족 (프리장 거래량 없음)")
+        B = post_bars([pre_flat] * 10 + [flat] * 10 + [spike], start=(T, "09:00"))  # 10:00 봉: 평균 10봉 다 정규장
+        z = run_zone(B, info)
+        self.assertEqual(CV.trade_min(z.tL, B["t"][20] + pd.Timedelta(minutes=3), info, WT), 63.0)   # 09:00 -> 10:03 (시계 분)
+        self.assertIsNone(CV.entry_check(z, 20, B, B["t"][20] + pd.Timedelta(minutes=3), WT, 1e6, P0))
+
+
 class Exits(unittest.TestCase):
     """czv1_backtest.exit_sim: +10% 전엔 손절·마감만, +10% 뒤 3분봉 하락 전환"""
 
@@ -211,6 +250,7 @@ class RealConfig(unittest.TestCase):
                          [("기본", "stop", None), ("매수세", "buy", None), ("기본180", "stop", 180), ("매수세180", "buy", 180)])
         self.assertEqual(P["min_price"], 1.0)                                      # 12/12 밤 전체 가격 -> '1달러 이상으로 바꿔줘'
         self.assertEqual(c["live"], {"enabled": True, "variant": "기본180", "strategy": "CZ", "name": "🎯 C자리 +10"})   # 12/12 밤 실전
+        self.assertEqual(CV.pre_cfg(P), {"enabled": True, "live": False, "surge_min_pct": 30.0, "prefilter_pct": 3.0})  # 12/13 프리장 급등 (백테스트 손해 -> 알림·모의만)
         self.assertIn(c["live"]["variant"], [v["id"] for v in c["variants"]])
 
     def test_memory_from_quotes(self):
@@ -536,6 +576,128 @@ class LiveCZ(unittest.TestCase):
         self.L.check, self.L.cz_live = False, None
         self.buy()
         self.assertEqual((self.q(), len(self.cz.open)), ([], 4))                   # 모의는 그대로
+
+
+# 프리장 급등 PRE 의 오늘 정규장: 09:59 까지 옆으로 -> 10:00~10:02 거래량 2배 양봉 (신호) -> 위로
+PT = m1(T, "09:30", [(2.44, 2.46, 2.43, 2.44, 1e4)] * 30 + [(2.44, 2.49, 2.43, 2.48, 2e4)] * 3 + [(2.48, 2.50, 2.47, 2.49, 1e4)] * 10)
+PRE_QUOTES = [dict(symbol="PRE", regularMarketPrice=2.0, regularMarketTime=1, preMarketPrice=2.44),    # 장 전: 전날 종가 2.00, 프리장 +22%
+              dict(symbol="FLAT", regularMarketPrice=2.0, regularMarketTime=1, preMarketPrice=2.02),   # +1% -> 후보 아님
+              dict(symbol="ABC", regularMarketPrice=2.25, regularMarketTime=1, preMarketPrice=2.40)]   # 어제 급등으로 이미 감시
+
+
+class PreFlow(unittest.TestCase):
+    """12/13 사용자 '프리장에서 급등하고 내려오는 얘들도 감시' + '실전매매에 적용': 장 전 전 종목 시세 -> 프리장 1분봉 고가 +30% ->
+    감시 추가 (모의·실전 같이) -> 정규장 봉 10개 뒤부터 같은 C자리 신호. 임시 파일만 씀"""
+    f, prep, step, q, live = Flow.f, Flow.prep, Flow.step, LiveCZ.q, LiveCZ.live
+
+    def setUp(self):
+        Flow.setUp(self)
+        self.L.uni = dict(UNI, PRE={}, FLAT={})
+        self.pre_screens = []
+        test = self
+        base = VL._pb()
+
+        class PB2:
+            EXCHANGES, epoch_date, _yf = base.EXCHANGES, base.epoch_date, base._yf
+
+            @staticmethod
+            def screen_all():
+                test.pre_screens.append(1)
+                return PRE_QUOTES, None
+
+            @staticmethod
+            def download(tks, **kw):
+                if kw.get("prepost"):                                              # 프리장 포함 1분봉 (cz_pre_add)
+                    return {tk: PRE_M1 for tk in tks if tk == "PRE"}
+                if kw.get("period") == "5d":
+                    return {tk: DD for tk in tks if tk == "ABC"}
+                src = {"ABC": TT, "PRE": PT}
+                return {tk: src[tk][src[tk].index <= test.now] for tk in tks if tk in src}
+        VL._pb = lambda: PB2
+
+    def tearDown(self):
+        Flow.tearDown(self)
+
+    def pre(self, **kw):
+        self.cz.P = dict(self.cz.P, pre=dict(self.cz.P["pre"], **kw))
+
+    def test_prepare_adds_premarket_surge(self):
+        self.prep()
+        self.assertEqual((list(self.cz.mem), len(self.pre_screens)), (["ABC", "PRE"], 1))
+        m = self.cz.mem["PRE"]
+        self.assertEqual((m["src"], m["chg"], m["info"]["S"], m["info"]["H"], m["info"]["Ts"]), ("pre", 50.0, 2.0, 3.0, 4.0))
+        with open(self.f("mem.json"), encoding="utf-8") as fh:
+            mem = json.load(fh)
+        self.assertEqual((list(mem), mem[f"{T} pre"]), ([D, f"{T} pre"], {"PRE": {"pc": 2.0, "chg": 50.0}}))
+        self.assertEqual(self.sent, ["🧪 🎯 C자리 +10 · 오늘 감시 (어제 +30% 급등 1종목 · 오늘 프리장 +30% 급등 1종목)\n"
+                                     "ABC +41% · 급등 $1.60→$3.00 (31분) · 반값 $2.30\n"
+                                     "PRE 프리장 +50% · 급등 $2.00→$3.00 (4분) · 반값 $2.50"])
+
+    def test_live_watch_notice_lists_premarket(self):
+        self.pre(live=True)
+        self.L.check = False
+        self.prep()
+        (n,) = self.q(notice=True)
+        self.assertEqual((n["kind"], n["tk"]), ("watch", "ABC,PRE"))
+        self.assertEqual(n["text"], "👀 🎯 C자리 오늘 감시 2종목 (어제 +30% 급등 · 오늘 프리장 +30% 급등)\n"
+                                    "• <b>ABC</b> 어제 +41% · 반값 $2.30 · 이미 매집 구간 (지지 $2.20)\n"
+                                    "• <b>PRE</b> 오늘 프리장 +50% · 반값 $2.50 · 이미 매집 구간 (지지 $2.42)\n"
+                                    "반값 아래에서 거래량 1.2배 양봉 나오면 매수 (한국 23:30~05:00)\n"
+                                    "프리장 급등 종목은 한국 00:03 부터 (프리장 거래량을 몰라 정규장 봉으로 비교)")
+        self.L.cz_zone_seen.clear()
+        self.L.cz_zone_notice("PRE", self.cz.mem["PRE"]["post_d"], at(T, "10:03", 6), WT)
+        self.assertEqual(self.q(notice=True)[-1]["text"].split("\n")[1:],
+                         ["오늘 프리장 +50% 급등의 반값 $2.50 아래로 내려옴 · 지지 $2.42",
+                          "지지 안 깨고 4분 넘게 버틴 뒤 거래량 1.2배 양봉 나오면 매수 (손절 지지 -3% · 한국 00:03 부터)"])
+
+    def test_live_off_notices_say_paper_only(self):
+        self.pre(live=False)
+        self.L.check = False
+        self.prep()
+        (n,) = self.q(notice=True)
+        self.assertEqual(n["text"].split("\n")[2:], ["• <b>PRE</b> 오늘 프리장 +50% · 반값 $2.50 · 이미 매집 구간 (지지 $2.42) · 모의만",
+                                                     "반값 아래에서 거래량 1.2배 양봉 나오면 매수 (한국 23:30~05:00)",
+                                                     "프리장 급등 종목은 실전 매수 꺼둠 (백테스트 손해) - 알림·모의만"])
+        self.L.cz_zone_seen.clear()
+        self.L.cz_zone_notice("PRE", self.cz.mem["PRE"]["post_d"], at(T, "10:03", 6), WT)
+        self.assertEqual(self.q(notice=True)[-1]["text"].split("\n")[2],
+                         "지지 안 깨고 4분 넘게 버틴 뒤 거래량 1.2배 양봉 나오면 모의 매수만 (프리장 급등은 실전 매수 꺼둠)")
+
+    def test_premarket_signal_goes_live(self):
+        self.pre(live=True)
+        self.L.check = False
+        self.prep()
+        self.px.update(ABC=2.25, PRE=2.48)
+        self.step("10:00")                                                         # 09:57 봉까지는 옆으로
+        self.assertEqual(self.q(), [])
+        self.step("10:03")                                                         # 10:00 봉 거래량 2배 양봉
+        (r,) = self.q()
+        self.assertEqual((r["strategy"], r["tk"], r["surge"], r["chg_d"], r["L"], r["SL"], r["S"], r["H"], r["M"], r["bar"]),
+                         ("CZ", "PRE", "pre", 50.0, 2.42, 2.35, 2.0, 3.0, 2.5, "10:00"))
+        self.assertEqual([p["tk"] for p in self.cz.open], ["PRE"] * 4)
+        self.assertIn("오늘 프리장 $2.00→$3.00 급등 (4분) · 반값 $2.50 · 매집 357분", self.sent[-1])
+
+    def test_restart_uses_saved_premarket(self):
+        self.prep()
+        cz2 = VL.CZPaper(CFG, log=self.logs.append, state_file=self.f("st.json"), trades_file=self.f("tr.jsonl"),
+                         signals_file=self.f("sg.jsonl"), sender=self.sent.append, memory_file=self.f("mem.json"))
+        cz2.start_day(T)
+        self.L.cz = cz2
+        self.L.cz_prepare(at(T, "11:00"), WT)                                      # 장 중 재시작: 전 종목 시세 다시 안 봄
+        self.assertEqual((len(self.pre_screens), list(cz2.mem), cz2.mem["PRE"]["src"]), (1, ["ABC", "PRE"], "pre"))
+
+    def test_premarket_live_off_paper_only(self):
+        self.pre(live=False)
+        self.L.check = False
+        self.prep()
+        self.px.update(ABC=2.25, PRE=2.48)
+        self.step("10:03")
+        self.assertEqual((self.q(), [p["tk"] for p in self.cz.open]), ([], ["PRE"] * 4))
+
+    def test_premarket_off(self):
+        self.pre(enabled=False)
+        self.prep()
+        self.assertEqual((list(self.cz.mem), self.pre_screens), (["ABC"], []))
 
 
 if __name__ == "__main__":

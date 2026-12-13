@@ -6,6 +6,9 @@ czv1_core.py - C자리 V1.0 판단 (2026-12-12 사용자 스펙: '매집 중 선
 
 [기억] 급등일 D = 전 거래일: 종가가 그 전날 종가 +surge_min_pct (30%) 이상 · 종가 $min_price 이상 · 거래대금 $surge_min_dollar 이상
        -> 다음 거래일 T 에 C자리 감시 (memory_days 1 = 전날 급등만)
+[프리장 급등] (12/13~, cz.pre) T 의 프리장 (04:00~09:30) 고가가 전날 종가 +surge_min_pct 이상인 종목도 감시 (전날 급등이면 전날 것 우선).
+       급등폭 S = 전날 종가 (고점 전 프리장 저가가 더 낮으면 그 값) -> H = 프리장 고가. 고점 뒤 프리장 봉도 지지 저점에 넣음.
+       야후 프리장 거래량은 0 -> 거래량 평균 낼 봉 (vol_avg_bars) 이 다 정규장 봉일 때부터 진입 판단 (3분봉 10:00~)
 [급등폭] 급등일 정규장 1분봉: 고점 H (첫 번째 최고가 봉) · 급등 시작 S = min(전전날 종가, 고점 전 최저가)
        (갭으로 시작했으면 S = 전전날 종가, 시각 = 개장) · 급등 시간 Ts = S 시각 -> H 시각 (분)
        반값 M = S + (H - S) x retrace_pct (50%)
@@ -146,6 +149,45 @@ def surge_info(m1_d, pc, W_d):
     return dict(S=S, tS=tS, H=H, tH=tH, Ts=Ts, pc=float(pc), d_open=W_d["open"], d_close=W_d["close"])
 
 
+def pre_cfg(P):
+    """프리장 급등 감시 설정 (12/13 사용자 '프리장에서 급등하고 내려오는 얘들도 감시'). 없으면 꺼짐"""
+    return {"enabled": False, "live": False, "surge_min_pct": P.get("surge_min_pct", 30.0), "prefilter_pct": 3.0,
+            **(P.get("pre") or {})}
+
+
+def premarket_1m(raw, W_t):
+    """원본 1분봉 (프리장 포함) -> 오늘 프리장 봉만 (뉴욕 04:00~09:30)"""
+    import fl_core as FC
+    return FC.regular_1m(raw, dict(open=W_t["open"] - pd.Timedelta(hours=5, minutes=30), close=W_t["open"]))
+
+
+def pre_surge_info(pre, pc, W_t, surge_pct):
+    """오늘 프리장 1분봉 + 전날 종가 -> 급등 info (pre=True) / 프리장 고가가 +surge_pct 안 되면 None.
+    H = 프리장 최고가 (첫 번째 봉), S = min(전날 종가, 고점 전 프리장 최저가), 매집 시간은 그냥 시계 분 (d_close = 오늘 개장)"""
+    if pre is None or not len(pre) or not pc or pc <= 0:
+        return None
+    h, lo = pre["High"].to_numpy(float), pre["Low"].to_numpy(float)
+    iH = int(np.nanargmax(h))
+    H, tH = float(h[iH]), pre.index[iH]
+    if H < pc * (1 + surge_pct / 100):
+        return None
+    pre_lo = float(np.nanmin(lo[: iH + 1]))
+    if pc <= pre_lo:
+        S, tS = float(pc), pre.index[0]
+    else:
+        S, tS = pre_lo, pre.index[int(np.flatnonzero(lo[: iH + 1] <= pre_lo)[0])]
+    Ts = max(1.0, (tH - tS).total_seconds() / 60 + 1)
+    return dict(S=S, tS=tS, H=H, tH=tH, Ts=Ts, pc=float(pc), d_open=pre.index[0], d_close=W_t["open"], pre=True)
+
+
+def pre_post_bars(pre, info, P):
+    """프리장 1분봉 -> 고점 봉 다음 3분봉부터 (야후 프리장 거래량은 0 이라 거래량 0 으로 - 지지 저점 추적용)"""
+    bd = to_bars(pre, P["bar_min"])
+    bd = bd[bd.index > info["tH"].floor(f"{P['bar_min']}min")].copy()
+    bd["Volume"] = 0.0
+    return bd
+
+
 def half(info, P):
     return info["S"] + (info["H"] - info["S"]) * P["retrace_pct"] / 100
 
@@ -197,6 +239,8 @@ def entry_check(zone, k, B, t_end, W_t, cum_dollar, P):
     n = int(P["vol_avg_bars"])
     if k < n:
         return "거래량 평균 낼 봉 부족"
+    if zone.info.get("pre") and B["t"][k - n] < W_t["open"]:                  # 프리장 급등: 거래량 평균은 정규장 봉으로만
+        return "정규장 봉 부족 (프리장 거래량 없음)"
     avg = float(np.mean(B["v"][k - n:k]))
     if avg <= 0 or v < avg * P["vol_mult"]:
         return "거래량 증가 부족"

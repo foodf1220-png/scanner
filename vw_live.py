@@ -537,21 +537,34 @@ class CZPaper(VWPaper):
         except (OSError, ValueError):
             allm = {}
         allm[str(day)] = mem
-        allm = dict(sorted(allm.items())[-10:])                            # 최근 10 거래일만
+        allm = dict(sorted(allm.items())[-20:])                            # 최근 10 거래일 (날짜 + '날짜 pre' 프리장 급등)
         os.makedirs(os.path.dirname(self.memory_file), exist_ok=True)
         tmp = self.memory_file + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(allm, f, ensure_ascii=False)
         os.replace(tmp, self.memory_file)
 
+    def n_pre(self):
+        return sum(1 for m in self.mem.values() if m.get("src") == "pre")
+
+    def pre_head(self):
+        """프리장 급등 종목이 있으면 ' · 오늘 프리장 +30% 급등 N' (없으면 빈 문자열 - 예전 문구 그대로)"""
+        n = self.n_pre()
+        return f" · 오늘 프리장 +{CV.pre_cfg(self.P)['surge_min_pct']:g}% 급등 {n}종목" if n else ""
+
+    @staticmethod
+    def surge_word(m):
+        return "오늘 프리장" if m.get("src") == "pre" else "어제"
+
     def watch_text(self):
-        head = f"🧪 {self.title} · 오늘 감시 (어제 +{self.P['surge_min_pct']:g}% 급등 {len(self.mem)}종목)"
+        head = f"🧪 {self.title} · 오늘 감시 (어제 +{self.P['surge_min_pct']:g}% 급등 {len(self.mem) - self.n_pre()}종목{self.pre_head()})"
         if not self.mem:
             return head + "\n어제 조건 맞는 급등 없음 - 오늘 C자리 매매 없음"
         rows = []
         for tk, m in sorted(self.mem.items(), key=lambda a: -a[1]["dollar"]):
             i = m["info"]
-            rows.append(f"{tk} +{m['chg']:.0f}% · 급등 {money(i['S'])}→{money(i['H'])} ({i['Ts']:.0f}분) · 반값 {money(CV.half(i, self.P))}")
+            rows.append(f"{tk} {'프리장 ' if m.get('src') == 'pre' else ''}+{m['chg']:.0f}% · 급등 {money(i['S'])}→{money(i['H'])} "
+                        f"({i['Ts']:.0f}분) · 반값 {money(CV.half(i, self.P))}")
         return head + "\n" + "\n".join(rows)
 
     # ───────── 신호·매수 (3분봉 마감마다) ─────────
@@ -585,7 +598,8 @@ class CZPaper(VWPaper):
                          Ts=m["info"]["Ts"], Ta=round(CV.trade_min(z.tL, t_end, m["info"], W), 1),
                          tL=f"{pd.Timestamp(z.tL).tz_convert(FC.ET_S):%m/%d %H:%M}",
                          volx=round(B["v"][k] / float(B["v"][k - n:k].mean()), 2),
-                         close_pos=round((c - l) / (h - l), 2) if h > l else None, bar_close=c, chg_d=m["chg"])
+                         close_pos=round((c - l) / (h - l), 2) if h > l else None, bar_close=c, chg_d=m["chg"],
+                         pre=m.get("src") == "pre")
                 f["ratio"] = round(f["Ta"] / m["info"]["Ts"], 2)
                 out.append((v, f))
         return out
@@ -624,7 +638,7 @@ class CZPaper(VWPaper):
         self.send(f"🧪 {self.title} · {tk} 매수 {money(E)}" + (f" ({names})" if self.multi() else "") + "\n"
                   f"손절 {money(SL)} ({(SL / E - 1) * 100:+.1f}%, 지지 {money(f['L'])} 아래) · +{self.P['arm_pct']:g}% "
                   f"{money(arm)} 닿은 뒤 3분봉 첫 음봉에 청산\n"
-                  f"어제 {money(f['S'])}→{money(f['H'])} 급등 ({f['Ts']:.0f}분) · 반값 {money(f['M'])} · "
+                  f"{'오늘 프리장' if f.get('pre') else '어제'} {money(f['S'])}→{money(f['H'])} 급등 ({f['Ts']:.0f}분) · 반값 {money(f['M'])} · "
                   f"매집 {f['Ta']:.0f}분 ({f['ratio']:.1f}배) · 거래량 {f['volx']:.1f}배"
                   + "".join(f"\n{lim / 60:g}시간 버전: 뉴욕 {pd.Timestamp(now).tz_convert(FC.ET_S) + pd.Timedelta(minutes=lim):%H:%M} 까지 "
                             f"+{pct:g}% 못 가면 정리" for lim, pct in sorted(lims)))
@@ -710,8 +724,10 @@ class CZPaper(VWPaper):
         self._report(done, now)
 
     def day_note(self):
-        tks = sorted(self.mem)
-        head = f"어제 +{self.P['surge_min_pct']:g}% 급등 기억 {len(tks)}종목" + (f" ({', '.join(tks[:10])})" if tks else "")
+        tks = sorted(tk for tk, m in self.mem.items() if m.get("src") != "pre")
+        pre = sorted(tk for tk, m in self.mem.items() if m.get("src") == "pre")
+        head = (f"어제 +{self.P['surge_min_pct']:g}% 급등 기억 {len(tks)}종목" + (f" ({', '.join(tks[:10])})" if tks else "")
+                + (f" · 오늘 프리장 급등 {len(pre)}종목 ({', '.join(pre[:10])})" if pre else ""))
         nb = sum(1 for s in self.signals if s.get("bought"))
         return [head, f"C자리 신호 {len(self.signals)}건 · 매수 {nb}건" if self.signals else "오늘 C자리 신호 없음"]
 
@@ -876,11 +892,13 @@ class VWLive:
     def cz_watch_notice(self, now, W):
         """👀 장 전 한 번: 오늘 C자리 감시 목록 (어제 급등 · 반값 · 지금 매집 구간인지). 이미 구간 안인 종목은 ⏳ 알림 안 함"""
         cz, P = self.cz, self.cz.P
+        R = CV.pre_cfg(P)
         if not cz.mem:
             return self.notice("CZ", "watch", "-", f"👀 🎯 C자리 오늘 감시 없음\n어제 +{P['surge_min_pct']:g}% 넘게 급등한 종목 중 "
-                                                   f"조건 (${P['min_price']:g} 이상 · 거래대금 ${P['surge_min_dollar'] / 1e6:g}M) 맞는 게 없어요", now)
+                                                   f"조건 (${P['min_price']:g} 이상 · 거래대금 ${P['surge_min_dollar'] / 1e6:g}M) 맞는 게 없어요"
+                                                   + (f"\n오늘 프리장 +{R['surge_min_pct']:g}% 급등도 없어요" if R["enabled"] else ""), now)
         rows, alive = [], 0
-        for tk, m in sorted(cz.mem.items(), key=lambda a: -a[1]["dollar"]):
+        for tk, m in sorted(cz.mem.items(), key=lambda a: (a[1].get("src") == "pre", -a[1]["dollar"])):
             L, M, dead = self.cz_zone_state(tk, m["post_d"])
             if dead:
                 st = f"감시 끝 ({dead.split(' (')[0]})"
@@ -889,10 +907,23 @@ class VWLive:
                 self.cz_zone_seen.add(tk)
             else:
                 st, alive = "아직 반값 위", alive + 1
-            rows.append(f"• <b>{tk}</b> 어제 +{m['chg']:.0f}% · 반값 {money(M)} · {st}")
+            paper = m.get("src") == "pre" and not R["live"]
+            rows.append(f"• <b>{tk}</b> {cz.surge_word(m)} +{m['chg']:.0f}% · 반값 {money(M)} · {st}" + (" · 모의만" if paper else ""))
         self.cz_live_save()
-        self.notice("CZ", "watch", ",".join(cz.mem), f"👀 🎯 C자리 오늘 감시 {alive}종목 (어제 +{P['surge_min_pct']:g}% 급등)\n"
-                    + "\n".join(rows) + f"\n반값 아래에서 거래량 {P['vol_mult']:g}배 양봉 나오면 매수 ({self.cz_buy_hours(W)})", now)
+        src = (f"어제 +{P['surge_min_pct']:g}% 급등" + (f" · 오늘 프리장 +{R['surge_min_pct']:g}% 급등" if cz.n_pre() else ""))
+        pre_line = ""
+        if cz.n_pre():
+            pre_line = (f"\n프리장 급등 종목은 {self.cz_pre_wait(W)} (프리장 거래량을 몰라 정규장 봉으로 비교)" if R["live"]
+                        else "\n프리장 급등 종목은 실전 매수 꺼둠 (백테스트 손해) - 알림·모의만")
+        self.notice("CZ", "watch", ",".join(cz.mem), f"👀 🎯 C자리 오늘 감시 {alive}종목 ({src})\n"
+                    + "\n".join(rows) + f"\n반값 아래에서 거래량 {P['vol_mult']:g}배 양봉 나오면 매수 ({self.cz_buy_hours(W)})"
+                    + pre_line, now)
+
+    def cz_pre_wait(self, W):
+        """프리장 급등 종목 첫 매수 가능 시각: 거래량 평균 낼 정규장 봉 (vol_avg_bars) 이 다 쌓인 봉이 끝날 때"""
+        P = self.cz.P
+        t = W["open"] + pd.Timedelta(minutes=(int(P["vol_avg_bars"]) + 1) * P["bar_min"])
+        return f"한국 {t.tz_convert(KST_S):%H:%M} 부터"
 
     def cz_zone_notice(self, tk, post, now, W):
         """⏳ 오늘 3분봉으로 반값 아래에 처음 들어온 종목 (패턴 살아 있음) - 종목당 하루 1번"""
@@ -904,10 +935,13 @@ class VWLive:
         self.cz_zone_seen.add(tk)
         self.cz_live_save()
         m, P = self.cz.mem[tk], self.cz.P
+        pre = m.get("src") == "pre"
+        live = not pre or CV.pre_cfg(P)["live"]
         self.notice("CZ", "zone", tk, f"⏳ 🎯 C자리 매집 구간 · <b>{tk}</b> {money(float(post['Close'].iat[-1]))}\n"
-                                      f"어제 +{m['chg']:.0f}% 급등의 반값 {money(M)} 아래로 내려옴 · 지지 {money(L)}\n"
-                                      f"지지 안 깨고 {m['info']['Ts']:.0f}분 넘게 버틴 뒤 거래량 {P['vol_mult']:g}배 양봉 나오면 매수 "
-                                      f"(손절 지지 -{P['sl_buffer_pct']:g}%)", now)
+                                      f"{self.cz.surge_word(m)} +{m['chg']:.0f}% 급등의 반값 {money(M)} 아래로 내려옴 · 지지 {money(L)}\n"
+                                      f"지지 안 깨고 {m['info']['Ts']:.0f}분 넘게 버틴 뒤 거래량 {P['vol_mult']:g}배 양봉 나오면 "
+                                      + (f"매수 (손절 지지 -{P['sl_buffer_pct']:g}%" + (f" · {self.cz_pre_wait(W)}" if pre else "") + ")"
+                                         if live else "모의 매수만 (프리장 급등은 실전 매수 꺼둠)"), now)
 
     def cz_live_signal(self, tk, f, px, src, now):
         """실전 버전 (cz.live.variant) 이 사는 봉 -> strategy=CZ 한 줄 (종목당 하루 한 번). 손절은 monitor.py 가 실제 체결가로
@@ -915,12 +949,15 @@ class VWLive:
         if tk in self.cz_lv:
             return None
         L, P, v = self.cz_live, self.cz.P, self.cz_live_variant()
+        if f.get("pre") and not CV.pre_cfg(P)["live"]:
+            self.log(f"🔴 [실전 C자리] {tk} 프리장 급등 신호 - 실전 꺼짐 (cz.pre.live), 모의만")
+            return None
         lim = float(v.get("arm_within_min") or 0)
         need = float(v.get("arm_within_pct") or P["arm_pct"])
         SL = round_near(CV.stop_of(px, f["L"], P))
         rec = dict(strategy=L.get("strategy", "CZ"), tk=tk, px=round(px, 6), px_src=src, title=L.get("name") or self.cz.title,
                    t_detect=iso(now), bar=f["bar"], key=f"{tk}|{f['bar']}", L=f["L"], SL=SL, M=f["M"], S=f["S"], H=f["H"],
-                   chg_d=f["chg_d"], volx=f["volx"], ratio=f["ratio"], Ta=f["Ta"], variant=v["id"],
+                   chg_d=f["chg_d"], surge="pre" if f.get("pre") else "prev", volx=f["volx"], ratio=f["ratio"], Ta=f["Ta"], variant=v["id"],
                    plan=dict(kind="cz", L=f["L"], sl_buffer_pct=P["sl_buffer_pct"], max_risk_pct=P["max_risk_pct"],
                              arm_pct=P["arm_pct"], arm_within_min=lim, need_pct=need, bar_min=P["bar_min"]), block=None)
         self.cz_lv[tk] = dict(t_in=iso(now), px=px, arm=round_near(px * (1 + P["arm_pct"] / 100)),
@@ -1117,6 +1154,11 @@ class VWLive:
             cz.mem[tk] = dict(info=info, post_d=CV.post_peak_bars(d1, info, P), chg=x["chg"], dollar=x["dollar"])
         self.log(f"[{cz.title}] {D} +{P['surge_min_pct']:g}% 급등 {len(mem)}종목 ({src}) -> 오늘 감시 {len(cz.mem)}종목: "
                  + ", ".join(f"{tk} +{m['chg']:.0f}%" for tk, m in cz.mem.items()))
+        if CV.pre_cfg(P)["enabled"]:
+            try:
+                self.cz_pre_add(now, W)
+            except Exception as e:
+                self.log(f"[{cz.title}] 프리장 급등 찾기 오류 ({type(e).__name__}: {e}) - 어제 급등만 감시")
         if now < W["open"]:                                                 # 재시작 때는 다시 안 보냄
             cz.send(cz.watch_text())
             if self.cz_live:                                                # 🔴 실전 텔레그램 감시 목록 (12/12 밤~)
@@ -1124,6 +1166,61 @@ class VWLive:
                     self.cz_watch_notice(now, W)
                 except Exception as e:
                     self.log(f"🔴 [실전 C자리] 감시 목록 알림 오류: {type(e).__name__}: {e}")
+
+    def cz_pre_quotes(self, W):
+        """프리장 급등 후보 {종목: 전날 종가} - 야후 전 종목 시세 (약 20초). 장 전: 프리장 현재가 >= 전날 종가 +prefilter_pct %
+        (프리장 고가는 시세에 없어서 1분봉으로 다시 확인). 장 중 (재시작): 오늘 시가·프리장 가격 +prefilter_pct % 또는 오늘 고가 +15%"""
+        pb, R = _pb(), CV.pre_cfg(self.cz.P)
+        quotes, _ = pb.screen_all()
+        T = W["open"].date()
+        D = CV.prev_trading_day(T, lambda d: FC.market_hours(d, self.c))
+        g = 1 + R["prefilter_pct"] / 100
+        out = {}
+        for x in quotes:
+            s = x.get("symbol")
+            if s not in self.uni:
+                continue
+            d = pb.epoch_date(x.get("regularMarketTime"))
+            pre_px = x.get("preMarketPrice") or 0
+            if d == T:                                                      # 오늘 장 열림: 전날 종가 = previousClose
+                pc = x.get("regularMarketPreviousClose") or 0
+                ok = pc > 0 and (max(x.get("regularMarketOpen") or 0, pre_px) >= pc * g or (x.get("regularMarketDayHigh") or 0) >= pc * 1.15)
+            elif d == D:                                                    # 장 전: 마지막 정규장 = 전날 -> 그 값이 전날 종가
+                pc = x.get("regularMarketPrice") or 0
+                ok = pc > 0 and pre_px >= pc * g
+            else:
+                continue
+            if ok:
+                out[s] = float(pc)
+        return out
+
+    def cz_pre_add(self, now, W):
+        """🎯 프리장 급등 (12/13~): 오늘 프리장 고가가 전날 종가 +surge_min_pct % 이상인 종목도 감시에 추가 (어제 급등 종목은 그대로).
+        장 전 = 전 종목 시세로 후보 -> 프리장 포함 1분봉으로 고가 확인 -> 기억 파일 '날짜 pre' (재시작하면 그 종목만 다시 계산)"""
+        cz, P = self.cz, self.cz.P
+        R = CV.pre_cfg(P)
+        T = W["open"].date()
+        key = f"{T} pre"
+        saved = cz.load_memory(key) if now >= W["open"] else None
+        if saved is not None:
+            cands, src = {tk: float(x["pc"]) for tk, x in saved.items()}, "기억 파일"
+        else:
+            cands, src = self.cz_pre_quotes(W), ("장 전 전 종목 시세" if now < W["open"] else "장 중 전 종목 시세")
+        cands = {tk: pc for tk, pc in cands.items() if tk not in cz.mem}
+        data = _pb().download(sorted(cands), chunk=50, period="5d", interval="1m", prepost=True) if cands else {}
+        got = {}
+        for tk, pc in cands.items():
+            pre = CV.premarket_1m(data.get(tk), W)
+            info = CV.pre_surge_info(pre, pc, W, R["surge_min_pct"])
+            if info is None or info["H"] < P["min_price"]:
+                continue
+            chg = round((info["H"] / pc - 1) * 100, 1)
+            got[tk] = dict(pc=pc, chg=chg)
+            cz.mem[tk] = dict(info=info, post_d=CV.pre_post_bars(pre, info, P), chg=chg, dollar=0.0, src="pre")
+        if saved is None:
+            cz.save_memory(key, got)
+        self.log(f"[{cz.title}] 오늘 프리장 +{R['surge_min_pct']:g}% 급등 {len(got)}종목 ({src}, 후보 {len(cands)}) "
+                 f"-> 감시 추가{' (실전도)' if R['live'] else ' (모의만)'}: " + ", ".join(f"{tk} +{x['chg']:.0f}%" for tk, x in got.items()))
 
     def cz_step(self, now, W):
         """3분봉 마감마다 (bar_grace 초 뒤): 감시 종목 오늘 1분봉 -> 3분봉 -> 보유 청산 (음봉) -> 신호면 가상 매수"""
@@ -1335,7 +1432,8 @@ class VWLive:
                     f"{self.rt.R['base_bars']}봉 쉬고 돌파 (토스 {self.rt.R['poll_sec']:g}초, 추격 +{self.rt.R['max_chase_pct']:g}%까지) · "
                     + ("" if self.rt.signal_only else f"{self.rt.R['entry_delay_sec']:g}초 딜레이 체결 · ")
                     + f"{self.rt.describe()} | " if self.rt else "")
-                 + (f"{self.cz.title}: 어제 +{self.cz.P['surge_min_pct']:g}% 급등 {len(self.cz.mem)}종목 3분봉 감시 · "
+                 + (f"{self.cz.title}: 어제 +{self.cz.P['surge_min_pct']:g}% 급등 {len(self.cz.mem) - self.cz.n_pre()}종목"
+                    f"{self.cz.pre_head()} 3분봉 감시 · "
                     f"{self.cz.describe()} | " if self.cz else "") +
                  f"계좌 (전략마다 따로) 동시 {A['max_positions']} · "
                  f"종목당 {A['max_entries_per_ticker']}번 · -{A['day_stop_pct']:g}% · {A['loss_streak']}연패 {A['rest_min']}분 쉼 | "

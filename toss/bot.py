@@ -277,7 +277,8 @@ def signal_text(s):
     if s.get("strategy") == "CZ":                            # 🎯 C자리 (vw_live.py, 12/12 밤~)
         p = s.get("plan") or {}
         arm, lim = float(p.get("arm_pct") or CZ_ARM_PCT), float(p.get("arm_within_min") or 0)
-        lines.append(f"어제 +{s.get('chg_d') or 0:.0f}% 급등 → 반값 {money(s['M'])} 아래 매집 · 거래량 {s.get('volx') or 0:.1f}배")
+        lines.append(f"{'오늘 프리장' if s.get('surge') == 'pre' else '어제'} +{s.get('chg_d') or 0:.0f}% 급등 → 반값 {money(s['M'])} 아래 매집 · "
+                     f"거래량 {s.get('volx') or 0:.1f}배")
         lines.append(f"손절 약 {money(s['SL'])} ({(float(s['SL']) / px - 1) * 100:+.1f}%, 지지 {money(s['L'])} "
                      f"-{float(p.get('sl_buffer_pct', CZ_SL_BUFFER_PCT)):g}%) · +{arm:g}% {money(px * (1 + arm / 100))} 닿고 3분봉 첫 음봉에 익절")
         if lim:
