@@ -236,6 +236,8 @@ def entry_check(zone, k, B, t_end, W_t, cum_dollar, P):
         return "매집 구간 위 (돌파 뒤)"
     if l < L_prev:
         return "지지 저점 깨짐 (새 저점)"
+    if P.get("entry") == "base":                                             # 12/16 C자리 매집: 거래량 봉 안 기다림
+        return base_check(zone, k, B, t_end, W_t, cum_dollar, P)
     n = int(P["vol_avg_bars"])
     if k < n:
         return "거래량 평균 낼 봉 부족"
@@ -251,6 +253,24 @@ def entry_check(zone, k, B, t_end, W_t, cum_dollar, P):
     ratio = trade_min(zone.tL, t_end, zone.info, W_t) / zone.info["Ts"]
     if ratio < P["time_ratio_min"]:
         return f"매집 시간 부족 ({ratio:.2f}배)"
+    if cum_dollar < P["min_cum_dollar"] or c < P["min_price"]:
+        return "거래대금·가격 부족"
+    return None
+
+
+def base_check(zone, k, B, t_end, W_t, cum_dollar, P):
+    """C자리 매집 (12/16 사용자 '지지하고 한번 더 치기 전에 매집 구간에서 매매하고 기다리고'): entry_check 의 ①② (반값 아래 ·
+    새 저점 아님) 다음에 - 지지 저점 L 이 base_hold_min 분 넘게 안 깨짐 · 종가가 L 위 base_near_pct % 안 (지지 근처) ·
+    base_green 이면 양봉. 거래량 증가 봉은 안 기다림 (프리장 거래량 0 이어도 됨)"""
+    c = B["c"][k]
+    hold = trade_min(zone.tL, t_end, zone.info, W_t)
+    if hold < float(P.get("base_hold_min", 30)):
+        return f"지지 확인 중 ({hold:.0f}분 / {float(P.get('base_hold_min', 30)):g}분)"
+    near = P.get("base_near_pct")
+    if near is not None and c > zone.L * (1 + float(near) / 100):
+        return f"지지에서 멂 (+{(c / zone.L - 1) * 100:.1f}%)"
+    if P.get("base_green", True) and c < B["o"][k]:
+        return "음봉 (지지 확인 안 됨)"
     if cum_dollar < P["min_cum_dollar"] or c < P["min_price"]:
         return "거래대금·가격 부족"
     return None

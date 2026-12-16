@@ -392,6 +392,8 @@ class CZLive(unittest.TestCase):
         self.assertTrue(self.B.signal_text(s).startswith("🎯 C자리 +10 매수 신호 · <b>CODX</b> $2.45 · 한국 "))
         self.assertEqual(self.B.signal_text(self.sig(surge="pre", chg_d=50.0)).split("\n")[1],   # 12/13 프리장 급등 종목
                          "오늘 프리장 +50% 급등 → 반값 $2.50 아래 매집 · 거래량 2.0배")
+        self.assertEqual(self.B.signal_text(self.sig(entry="base", near=2.27, volx=None)).split("\n")[1],   # 12/16 C자리 매집 진입
+                         "어제 +41% 급등 → 반값 $2.50 아래 매집 · 지지 $2.20 60분 버팀 · 지지 +2.3% 에서 매집 매수")
         self.assertEqual(self.M.exit_label("acct"), "계좌 -5% 청산")
 
     def test_notice_relayed_for_live_strategies_only(self):

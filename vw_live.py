@@ -503,8 +503,20 @@ class CZPaper(VWPaper):
         self.mem = {}                                                      # 오늘 감시: {종목: dict(info, post_d, chg, dollar)}
         self.mem_day, self.mem_src = None, ""
 
+    BASE_KEYS = ("pa", "entry", "base_hold_min", "base_near_pct", "base_green")
+
     def pv(self, v):
-        return dict(self.P, pa=v.get("pa", self.P["pa"]))
+        """버전 설정 = 공통 cz + 버전의 진입 방식 (pa · 12/16 매집 entry/base_*)"""
+        return {**self.P, **{k: v[k] for k in self.BASE_KEYS if k in v}}
+
+    def entry_text(self, P):
+        """진입 조건 한 줄: 매집 (지지 N분 버팀 · 지지 +x% 안 · 양봉) / 예전 (거래량 x배 양봉 · 매집 x배)"""
+        if P.get("entry") == "base":
+            near = P.get("base_near_pct")
+            return (f"반값 아래 지지 {float(P.get('base_hold_min', 30)):g}분 버팀" + (f" · 지지 +{float(near):g}% 안" if near is not None else "")
+                    + (" 양봉" if P.get("base_green", True) else "") + " 매수 (거래량 안 기다림)")
+        return (f"{'매수세 (봉 위쪽 마감)' if P.get('pa') == 'buy' else '양봉·직전 종가 이상'} · 거래량 {P['vol_mult']:g}배 · "
+                f"매집 {P['time_ratio_min']:g}배")
 
     def need_pct(self, v):
         return float(v.get("arm_within_pct") or self.P["arm_pct"])
@@ -512,9 +524,9 @@ class CZPaper(VWPaper):
     def exit_text(self, v):
         P = self.P
         lim = float(v.get("arm_within_min") or 0)
-        return (f"{'매수세 (봉 위쪽 마감)' if v.get('pa') == 'buy' else '양봉·직전 종가 이상'} · 거래량 {P['vol_mult']:g}배 · "
-                f"매집 {P['time_ratio_min']:g}배 · +{P['arm_pct']:g}% 뒤 3분봉 첫 음봉 · 손절 지지 -{P['sl_buffer_pct']:g}% (최대 -{P['max_risk_pct']:g}%)"
-                + (f" · {lim / 60:g}시간 안에 +{self.need_pct(v):g}% 못 가면 정리" if lim else ""))
+        return (f"{self.entry_text(self.pv(v))} · +{P['arm_pct']:g}% 뒤 3분봉 첫 음봉 · 손절 지지 -{P['sl_buffer_pct']:g}% (최대 -{P['max_risk_pct']:g}%)"
+                + (f" · {lim / 60:g}시간 안에 +{self.need_pct(v):g}% 못 가면 정리" if lim
+                   else " · 시간 제한 없음 (마감까지 기다림)" if v.get("entry") == "base" else ""))
 
     def describe(self):
         return ", ".join(f"{v['name']} {self.exit_text(v)}" for v in self.variants)
@@ -594,12 +606,14 @@ class CZPaper(VWPaper):
             if why is None:
                 n = int(P["vol_avg_bars"])
                 h, l, c = B["h"][k], B["l"][k], B["c"][k]
+                avg = float(B["v"][max(0, k - n):k].mean()) if k > 0 else 0.0
                 f = dict(bar=f"{t_bar:%H:%M}", L=round(z.L, 6), M=round(z.M, 6), S=m["info"]["S"], H=m["info"]["H"],
                          Ts=m["info"]["Ts"], Ta=round(CV.trade_min(z.tL, t_end, m["info"], W), 1),
                          tL=f"{pd.Timestamp(z.tL).tz_convert(FC.ET_S):%m/%d %H:%M}",
-                         volx=round(B["v"][k] / float(B["v"][k - n:k].mean()), 2),
+                         volx=round(B["v"][k] / avg, 2) if avg > 0 else None,      # 매집 진입은 프리장 (거래량 0) 봉 뒤라 없을 수 있음
                          close_pos=round((c - l) / (h - l), 2) if h > l else None, bar_close=c, chg_d=m["chg"],
-                         pre=m.get("src") == "pre")
+                         pre=m.get("src") == "pre", entry=self.pv(v).get("entry") or "vol",
+                         near=round((c / z.L - 1) * 100, 2) if z.L else None)
                 f["ratio"] = round(f["Ta"] / m["info"]["Ts"], 2)
                 out.append((v, f))
         return out
@@ -639,7 +653,8 @@ class CZPaper(VWPaper):
                   f"손절 {money(SL)} ({(SL / E - 1) * 100:+.1f}%, 지지 {money(f['L'])} 아래) · +{self.P['arm_pct']:g}% "
                   f"{money(arm)} 닿은 뒤 3분봉 첫 음봉에 청산\n"
                   f"{'오늘 프리장' if f.get('pre') else '어제'} {money(f['S'])}→{money(f['H'])} 급등 ({f['Ts']:.0f}분) · 반값 {money(f['M'])} · "
-                  f"매집 {f['Ta']:.0f}분 ({f['ratio']:.1f}배) · 거래량 {f['volx']:.1f}배"
+                  + (f"지지 {f['Ta']:.0f}분 버팀 · 지지 +{f['near']:.1f}% 에서 매집 매수" if f.get("entry") == "base"
+                     else f"매집 {f['Ta']:.0f}분 ({f['ratio']:.1f}배) · 거래량 {f['volx'] or 0:.1f}배")
                   + "".join(f"\n{lim / 60:g}시간 버전: 뉴욕 {pd.Timestamp(now).tz_convert(FC.ET_S) + pd.Timedelta(minutes=lim):%H:%M} 까지 "
                             f"+{pct:g}% 못 가면 정리" for lim, pct in sorted(lims)))
 
@@ -913,15 +928,37 @@ class VWLive:
         src = (f"어제 +{P['surge_min_pct']:g}% 급등" + (f" · 오늘 프리장 +{R['surge_min_pct']:g}% 급등" if cz.n_pre() else ""))
         pre_line = ""
         if cz.n_pre():
-            pre_line = (f"\n프리장 급등 종목은 {self.cz_pre_wait(W)} (프리장 거래량을 몰라 정규장 봉으로 비교)" if R["live"]
-                        else "\n프리장 급등 종목은 실전 매수 꺼둠 (백테스트 손해) - 알림·모의만")
+            if not R["live"]:
+                pre_line = "\n프리장 급등 종목은 실전 매수 꺼둠 (백테스트 손해) - 알림·모의만"
+            elif not self.cz_base():
+                pre_line = f"\n프리장 급등 종목은 {self.cz_pre_wait(W)} (프리장 거래량을 몰라 정규장 봉으로 비교)"
         self.notice("CZ", "watch", ",".join(cz.mem), f"👀 🎯 C자리 오늘 감시 {alive}종목 ({src})\n"
-                    + "\n".join(rows) + f"\n반값 아래에서 거래량 {P['vol_mult']:g}배 양봉 나오면 매수 ({self.cz_buy_hours(W)})"
+                    + "\n".join(rows) + f"\n{self.cz_rule_line()} ({self.cz_buy_hours(W)})"
                     + pre_line, now)
 
+    def cz_live_pv(self):
+        v = self.cz_live_variant()
+        return self.cz.pv(v) if v else self.cz.P
+
+    def cz_base(self):
+        """실전 버전이 12/16 매집 진입인가"""
+        return self.cz_live_pv().get("entry") == "base"
+
+    def cz_rule_line(self):
+        """알림에 쓰는 실전 매수 조건 한 줄"""
+        P = self.cz_live_pv()
+        if self.cz_base():
+            near = P.get("base_near_pct")
+            return (f"반값 아래 지지 {float(P.get('base_hold_min', 30)):g}분 버티고 "
+                    + (f"지지 +{float(near):g}% 안에서 " if near is not None else "") + ("양봉이면 " if P.get("base_green", True) else "")
+                    + f"매수 · 손절 지지 -{P['sl_buffer_pct']:g}%")
+        return f"반값 아래에서 거래량 {P['vol_mult']:g}배 양봉 나오면 매수"
+
     def cz_pre_wait(self, W):
-        """프리장 급등 종목 첫 매수 가능 시각: 거래량 평균 낼 정규장 봉 (vol_avg_bars) 이 다 쌓인 봉이 끝날 때"""
+        """프리장 급등 종목 첫 매수 가능 시각: 거래량 평균 낼 정규장 봉 (vol_avg_bars) 이 다 쌓인 봉이 끝날 때 (매집 진입은 개장부터)"""
         P = self.cz.P
+        if self.cz_base():
+            return f"한국 {W['buy_start'].tz_convert(KST_S):%H:%M} 부터"
         t = W["open"] + pd.Timedelta(minutes=(int(P["vol_avg_bars"]) + 1) * P["bar_min"])
         return f"한국 {t.tz_convert(KST_S):%H:%M} 부터"
 
@@ -937,11 +974,20 @@ class VWLive:
         m, P = self.cz.mem[tk], self.cz.P
         pre = m.get("src") == "pre"
         live = not pre or CV.pre_cfg(P)["live"]
-        self.notice("CZ", "zone", tk, f"⏳ 🎯 C자리 매집 구간 · <b>{tk}</b> {money(float(post['Close'].iat[-1]))}\n"
-                                      f"{self.cz.surge_word(m)} +{m['chg']:.0f}% 급등의 반값 {money(M)} 아래로 내려옴 · 지지 {money(L)}\n"
-                                      f"지지 안 깨고 {m['info']['Ts']:.0f}분 넘게 버틴 뒤 거래량 {P['vol_mult']:g}배 양봉 나오면 "
-                                      + (f"매수 (손절 지지 -{P['sl_buffer_pct']:g}%" + (f" · {self.cz_pre_wait(W)}" if pre else "") + ")"
-                                         if live else "모의 매수만 (프리장 급등은 실전 매수 꺼둠)"), now)
+        head = (f"⏳ 🎯 C자리 매집 구간 · <b>{tk}</b> {money(float(post['Close'].iat[-1]))}\n"
+                f"{self.cz.surge_word(m)} +{m['chg']:.0f}% 급등의 반값 {money(M)} 아래로 내려옴 · 지지 {money(L)}\n")
+        if self.cz_base():
+            LP = self.cz_live_pv()
+            near = LP.get("base_near_pct")
+            body = (f"지지 안 깨고 {float(LP.get('base_hold_min', 30)):g}분 버티고 "
+                    + (f"{money(L * (1 + float(near) / 100))} (지지 +{float(near):g}%) 아래에서 " if near is not None else "")
+                    + ("양봉이면 " if LP.get("base_green", True) else "")
+                    + (f"매수 · 손절 지지 -{P['sl_buffer_pct']:g}% · 2차 상승까지 기다림" if live else "모의 매수만 (프리장 급등은 실전 매수 꺼둠)"))
+        else:
+            body = (f"지지 안 깨고 {m['info']['Ts']:.0f}분 넘게 버틴 뒤 거래량 {P['vol_mult']:g}배 양봉 나오면 "
+                    + (f"매수 (손절 지지 -{P['sl_buffer_pct']:g}%" + (f" · {self.cz_pre_wait(W)}" if pre else "") + ")"
+                       if live else "모의 매수만 (프리장 급등은 실전 매수 꺼둠)"))
+        self.notice("CZ", "zone", tk, head + body, now)
 
     def cz_live_signal(self, tk, f, px, src, now):
         """실전 버전 (cz.live.variant) 이 사는 봉 -> strategy=CZ 한 줄 (종목당 하루 한 번). 손절은 monitor.py 가 실제 체결가로
@@ -958,6 +1004,7 @@ class VWLive:
         rec = dict(strategy=L.get("strategy", "CZ"), tk=tk, px=round(px, 6), px_src=src, title=L.get("name") or self.cz.title,
                    t_detect=iso(now), bar=f["bar"], key=f"{tk}|{f['bar']}", L=f["L"], SL=SL, M=f["M"], S=f["S"], H=f["H"],
                    chg_d=f["chg_d"], surge="pre" if f.get("pre") else "prev", volx=f["volx"], ratio=f["ratio"], Ta=f["Ta"], variant=v["id"],
+                   entry=f.get("entry") or "vol", near=f.get("near"),
                    plan=dict(kind="cz", L=f["L"], sl_buffer_pct=P["sl_buffer_pct"], max_risk_pct=P["max_risk_pct"],
                              arm_pct=P["arm_pct"], arm_within_min=lim, need_pct=need, bar_min=P["bar_min"]), block=None)
         self.cz_lv[tk] = dict(t_in=iso(now), px=px, arm=round_near(px * (1 + P["arm_pct"] / 100)),
