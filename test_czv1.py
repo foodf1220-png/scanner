@@ -274,12 +274,12 @@ class RealConfig(unittest.TestCase):
         self.assertEqual((P["surge_min_pct"], P["retrace_pct"], P["bar_min"], P["vol_mult"], P["time_ratio_min"], P["exit"],
                           P["arm_pct"], P["sl_buffer_pct"], P["max_risk_pct"], P["max_entries_per_ticker"]),
                          (30.0, 50.0, 3, 1.2, 1.0, "red1", 10.0, 3.0, 10.0, 1))   # 12/12 밤 손절 지지 -1 -> -3%
-        self.assertEqual([(v["id"], v.get("entry"), v.get("base_near_pct"), v.get("arm_within_min")) for v in c["variants"]],
-                         [("기본180", None, None, 180), ("매집", "base", 5.0, None), ("매집180", "base", 5.0, 180),
-                          ("매집넓게", "base", None, 180)])                       # 12/16 모의 = 실전 기본 3시간 + 매집 3개
+        self.assertEqual([(v["id"], v.get("entry"), v.get("base_near_pct"), v.get("arm_within_min"), v.get("buy_end_et")) for v in c["variants"]],
+                         [("기본180", None, None, 180, "13:00"), ("매집", "base", 5.0, None, None), ("매집180", "base", 5.0, 180, None),
+                          ("매집넓게", "base", None, 180, None)])                 # 12/16 모의 = 실전 기본 3시간 (13시 마감) + 매집 3개
         self.assertEqual(P["min_price"], 1.0)                                      # 12/12 밤 전체 가격 -> '1달러 이상으로 바꿔줘'
-        self.assertEqual(c["live"], {"enabled": True, "variant": "매집", "strategy": "CZ", "name": "🎯 C자리 +10"})   # 12/16 '매집 실전 해줘'
-        self.assertEqual(CV.pre_cfg(P), {"enabled": True, "live": True, "surge_min_pct": 30.0, "prefilter_pct": 3.0})   # 12/16 프리장 급등도 실전
+        self.assertEqual(c["live"], {"enabled": True, "variant": "기본180", "strategy": "CZ", "name": "🎯 C자리 +10"})   # 12/16 22:4x '적용해서 오늘 보자'
+        self.assertEqual(CV.pre_cfg(P), {"enabled": True, "live": False, "surge_min_pct": 30.0, "prefilter_pct": 3.0})  # 전날 급등만 실전
         self.assertIn(c["live"]["variant"], [v["id"] for v in c["variants"]])
 
     def test_memory_from_quotes(self):
@@ -754,8 +754,7 @@ class BaseFlow(unittest.TestCase):
         self.px["ABC"] = 2.25
         self.step("09:57")                                                         # 거래대금 $500k 넘은 첫 봉 (09:54~09:57, 옆으로)
         self.assertEqual([p["v"] for p in self.cz.open], ["매집", "매집180", "매집넓게"])   # 기본 3시간은 거래량 기다림
-        (r,) = self.q()                                                            # 12/16 '매집 실전 해줘' -> 실전 신호 (시간 제한 없음)
-        self.assertEqual((r["tk"], r["entry"], r["variant"], r["plan"]["arm_within_min"]), ("ABC", "base", "매집", 0.0))
+        self.assertEqual(self.q(), [])                                             # 실전 = 기본 3시간 (12/16 22:4x 되돌림) -> 매집 봉은 실전 신호 아님
         f = self.cz.open[0]["feat"]
         self.assertEqual((f["entry"], f["near"], f["Ta"], f["volx"]), ("base", 2.27, 330.0, 1.0))
         self.assertIn("어제 $1.60→$3.00 급등 (31분) · 반값 $2.30 · 지지 330분 버팀 · 지지 +2.3% 에서 매집 매수", self.sent[-1])
@@ -786,6 +785,69 @@ class BaseFlow(unittest.TestCase):
         (r,) = self.q()
         self.assertEqual((r["strategy"], r["tk"], r["entry"], r["near"], r["variant"], r["plan"]["arm_within_min"], r["SL"]),
                          ("CZ", "ABC", "base", 2.27, "매집", 0.0, 2.13))
+
+
+class BuyEnd(unittest.TestCase):
+    """12/16 22:4x '예전 실전 + 13시 마감 적용해서 오늘 보자': 버전 buy_end_et 뒤 끝난 봉에선 그 버전만 안 삼 (다른 버전은 그대로).
+    실전 = 기본 3시간 + 13:00 -> 알림 매수 시간 한국 ~03:00 (겨울). 임시 파일만"""
+    f, prep, step, q = Flow.f, Flow.prep, Flow.step, LiveCZ.q
+
+    def setUp(self, end="13:00"):
+        v4 = [dict(v, buy_end_et=end) if v["id"] == "기본180" else v for v in OLD4]
+        cfg = dict(CFG4, cz=dict(CFG4["cz"], variants=v4))
+        Flow.setUp(self)
+        self.L = VL.VWLive(cfg, check=True)
+        self.L.log = self.logs.append
+        self.L.queue, self.L.cz_live_file = self.f("q.jsonl"), self.f("live.json")
+        self.cz = VL.CZPaper(cfg, log=self.logs.append, state_file=self.f("st.json"), trades_file=self.f("tr.jsonl"),
+                             signals_file=self.f("sg.jsonl"), sender=self.sent.append, memory_file=self.f("mem.json"))
+        self.cz.start_day(T)
+        self.L.cz, self.L.uni = self.cz, UNI
+        self.L.quote = lambda tks, W: {tk: (self.px[tk], "토스") for tk in tks if tk in self.px}
+
+    def tearDown(self):
+        Flow.tearDown(self)
+
+    def test_v_end(self):
+        v = dict(OLD4[2], buy_end_et="13:00")
+        self.assertEqual(VL.CZPaper.v_end(v, WT), at(T, "13:00"))
+        self.assertEqual(VL.CZPaper.v_end(OLD4[2], WT), WT["buy_end"])          # 없으면 공통 마감 그대로
+        self.assertEqual(VL.CZPaper.v_end(dict(v, buy_end_et="17:00"), WT), WT["buy_end"])   # 공통 마감보다 늦으면 공통
+        self.assertEqual(VL.CZPaper.v_end(None, WT), WT["buy_end"])
+
+    def test_before_end_buys_as_before(self):
+        self.L.check = False
+        self.prep()
+        self.px["ABC"] = 2.28
+        self.step("10:15")
+        self.assertEqual(sorted(p["v"] for p in self.cz.open), ["기본", "기본180", "매수세", "매수세180"])
+        (r,) = self.q()
+        self.assertEqual((r["tk"], r["variant"]), ("ABC", "기본180"))
+        self.assertIn("새 매수 뉴욕 13:00 까지", self.cz.exit_text(self.cz.variants[2]))
+        n = self.q(notice=True)[0]
+        self.assertEqual(n["kind"], "watch")
+        self.assertTrue(n["text"].endswith("반값 아래에서 거래량 1.2배 양봉 나오면 매수 (한국 23:30~03:00)"))
+
+    def test_after_end_only_that_version_skips(self):
+        self.tearDown()
+        self.setUp(end="10:00")                                                    # 같은 봉 (10:12~10:15) 을 마감 뒤로
+        self.L.check = False
+        self.prep()
+        self.px["ABC"] = 2.28
+        self.step("10:15")
+        self.assertEqual(sorted(p["v"] for p in self.cz.open), ["기본", "매수세", "매수세180"])   # 마감 없는 버전은 삼
+        self.assertEqual(self.q(), [])                                             # 실전 (기본180) 신호 없음
+
+    def test_zone_notice_after_end_silent(self):
+        self.L.check = False
+        self.prep()
+        self.L.cz_zone_seen.clear()
+        self.L.cz_zone_notice("ABC", self.cz.mem["ABC"]["post_d"], at(T, "09:33", 6), WT)
+        self.assertTrue(self.q(notice=True)[-1]["text"].endswith("(손절 지지 -3% · 한국 03:00 까지)"))
+        k = len(self.q(notice=True))
+        self.L.cz_zone_seen.clear()
+        self.L.cz_zone_notice("ABC", self.cz.mem["ABC"]["post_d"], at(T, "13:03", 6), WT)
+        self.assertEqual(len(self.q(notice=True)), k)                              # 13시 뒤엔 ⏳ 알림 안 보냄
 
 
 if __name__ == "__main__":

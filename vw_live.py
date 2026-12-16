@@ -521,12 +521,22 @@ class CZPaper(VWPaper):
     def need_pct(self, v):
         return float(v.get("arm_within_pct") or self.P["arm_pct"])
 
+    @staticmethod
+    def v_end(v, W):
+        """버전의 새 매수 마감 (12/16 '예전 실전 + 뉴욕 13시 마감 적용'): buy_end_et 있으면 min(공통 마감, 뉴욕 그 시각).
+        13시 뒤 매수는 15:30 정리 전에 +10% 갈 시간이 모자람 (백테스트 11건 중 1승 · +10% 닿은 것 0)"""
+        e = v.get("buy_end_et") if v else None
+        if not e:
+            return W["buy_end"]
+        return min(W["buy_end"], W["open"].normalize() + pd.Timedelta(minutes=VC._hm(e)))
+
     def exit_text(self, v):
         P = self.P
         lim = float(v.get("arm_within_min") or 0)
         return (f"{self.entry_text(self.pv(v))} · +{P['arm_pct']:g}% 뒤 3분봉 첫 음봉 · 손절 지지 -{P['sl_buffer_pct']:g}% (최대 -{P['max_risk_pct']:g}%)"
                 + (f" · {lim / 60:g}시간 안에 +{self.need_pct(v):g}% 못 가면 정리" if lim
-                   else " · 시간 제한 없음 (마감까지 기다림)" if v.get("entry") == "base" else ""))
+                   else " · 시간 제한 없음 (마감까지 기다림)" if v.get("entry") == "base" else "")
+                + (f" · 새 매수 뉴욕 {v['buy_end_et']} 까지" if v.get("buy_end_et") else ""))
 
     def describe(self):
         return ", ".join(f"{v['name']} {self.exit_text(v)}" for v in self.variants)
@@ -600,7 +610,7 @@ class CZPaper(VWPaper):
         cum = float((B["c"][today] * B["v"][today]).sum())
         out = []
         for v in self.variants:
-            if self.entered(v["id"], tk) >= P["max_entries_per_ticker"]:
+            if self.entered(v["id"], tk) >= P["max_entries_per_ticker"] or t_end > self.v_end(v, W):
                 continue
             why = CV.entry_check(z, k, B, t_end, W, cum, self.pv(v))
             if why is None:
@@ -902,7 +912,8 @@ class VWLive:
         return z.L, z.M, z.dead
 
     def cz_buy_hours(self, W):
-        return f"한국 {W['buy_start'].tz_convert(KST_S):%H:%M}~{W['buy_end'].tz_convert(KST_S):%H:%M}"
+        """실전 버전 새 매수 시간 (12/16~ 기본 3시간 = 뉴욕 13:00 마감)"""
+        return f"한국 {W['buy_start'].tz_convert(KST_S):%H:%M}~{self.cz.v_end(self.cz_live_variant(), W).tz_convert(KST_S):%H:%M}"
 
     def cz_watch_notice(self, now, W):
         """👀 장 전 한 번: 오늘 C자리 감시 목록 (어제 급등 · 반값 · 지금 매집 구간인지). 이미 구간 안인 종목은 ⏳ 알림 안 함"""
@@ -971,6 +982,11 @@ class VWLive:
             return
         self.cz_zone_seen.add(tk)
         self.cz_live_save()
+        lv = self.cz_live_variant()
+        end = self.cz.v_end(lv, W)
+        if now > end:                                                       # 12/16~ 실전 새 매수 마감 (뉴욕 13:00) 지남 -> 알림 안 함
+            return
+        till = f" · 한국 {end.tz_convert(KST_S):%H:%M} 까지" if lv and lv.get("buy_end_et") else ""
         m, P = self.cz.mem[tk], self.cz.P
         pre = m.get("src") == "pre"
         live = not pre or CV.pre_cfg(P)["live"]
@@ -985,7 +1001,7 @@ class VWLive:
                     + (f"매수 · 손절 지지 -{P['sl_buffer_pct']:g}% · 2차 상승까지 기다림" if live else "모의 매수만 (프리장 급등은 실전 매수 꺼둠)"))
         else:
             body = (f"지지 안 깨고 {m['info']['Ts']:.0f}분 넘게 버틴 뒤 거래량 {P['vol_mult']:g}배 양봉 나오면 "
-                    + (f"매수 (손절 지지 -{P['sl_buffer_pct']:g}%" + (f" · {self.cz_pre_wait(W)}" if pre else "") + ")"
+                    + (f"매수 (손절 지지 -{P['sl_buffer_pct']:g}%" + (f" · {self.cz_pre_wait(W)}" if pre else "") + till + ")"
                        if live else "모의 매수만 (프리장 급등은 실전 매수 꺼둠)"))
         self.notice("CZ", "zone", tk, head + body, now)
 
