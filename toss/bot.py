@@ -254,8 +254,8 @@ def strategy_line():
         ex = f" · 익절 +{tp}% / 손절 -{sl}%" if os.environ.get("EXIT_MODE", "fl").lower() == "pct" and tp and sl else ""
         parts.append(f"{names}{ex}" + (f" · 최대 {hold:g}분" if hold else ""))
     if "CZ" in ACCEPT:
-        parts.append(f"{strat_name('CZ')} · 손절 지지 -{float(CZ_SL_BUFFER_PCT):g}% (최대 -10%) · +{float(CZ_ARM_PCT):g}% 뒤 3분봉 첫 음봉 · "
-                     f"3시간 안에 못 가면 정리")
+        parts.append(f"{strat_name('CZ')} · 손절 지지 -{float(CZ_SL_BUFFER_PCT):g}% (최대 -10%) · +{float(CZ_ARM_PCT):g}% 뒤 3분봉 첫 음봉"
+                     " (시간 정리는 신호마다)")                      # 12/16 매집 = 시간 제한 없음, 기본 3시간 = 3시간 (신호 카드에 표시)
     return "\n".join("실전 " + p for p in parts)
 
 

@@ -384,7 +384,7 @@ class CZLive(unittest.TestCase):
     def test_names(self):
         self.assertEqual(self.B.strat_name("CZ"), "🎯 C자리 +10")
         self.assertEqual(self.B.strategy_line(), "실전 🚩 깃발 +5 · 익절 +5% / 손절 -5%\n실전 🎯 C자리 +10 · 손절 지지 -3% (최대 -10%) · "
-                                                 "+10% 뒤 3분봉 첫 음봉 · 3시간 안에 못 가면 정리")
+                                                 "+10% 뒤 3분봉 첫 음봉 (시간 정리는 신호마다)")
         s = self.sig()
         self.assertEqual(self.B.signal_text(s).split("\n")[1:], ["어제 +41% 급등 → 반값 $2.50 아래 매집 · 거래량 2.0배",
                                                                  "손절 약 $2.21 (-9.8%, 지지 $2.20 -3%) · +10% $2.70 닿고 3분봉 첫 음봉에 익절",

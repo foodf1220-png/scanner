@@ -22,7 +22,8 @@ OLD4 = [{"id": "기본", "name": "기본", "pa": "stop", "tp_pct": 10.0, "sl_pct
         {"id": "매수세", "name": "매수세", "pa": "buy", "tp_pct": 10.0, "sl_pct": 10.0, "hold_min": 0},
         {"id": "기본180", "name": "기본 3시간", "pa": "stop", "arm_within_min": 180, "tp_pct": 10.0, "sl_pct": 10.0, "hold_min": 0},
         {"id": "매수세180", "name": "매수세 3시간", "pa": "buy", "arm_within_min": 180, "tp_pct": 10.0, "sl_pct": 10.0, "hold_min": 0}]
-CFG4 = dict(CFG, cz=dict(CFG["cz"], variants=OLD4))
+CFG4 = dict(CFG, cz=dict(CFG["cz"], variants=OLD4, live=dict(CFG["cz"]["live"], variant="기본180"),   # 12/12~12/16 실전 = 기본 3시간
+                          pre=dict(CFG["cz"]["pre"], live=False)))
 P0 = dict(CV.CV_DEFAULTS)
 D, T = "2026-12-01", "2026-12-02"
 WD, WT = FC.day_windows(pd.Timestamp(D).date(), CFG), FC.day_windows(pd.Timestamp(T).date(), CFG)
@@ -277,8 +278,8 @@ class RealConfig(unittest.TestCase):
                          [("기본180", None, None, 180), ("매집", "base", 5.0, None), ("매집180", "base", 5.0, 180),
                           ("매집넓게", "base", None, 180)])                       # 12/16 모의 = 실전 기본 3시간 + 매집 3개
         self.assertEqual(P["min_price"], 1.0)                                      # 12/12 밤 전체 가격 -> '1달러 이상으로 바꿔줘'
-        self.assertEqual(c["live"], {"enabled": True, "variant": "기본180", "strategy": "CZ", "name": "🎯 C자리 +10"})   # 12/12 밤 실전
-        self.assertEqual(CV.pre_cfg(P), {"enabled": True, "live": False, "surge_min_pct": 30.0, "prefilter_pct": 3.0})  # 12/13 프리장 급등 (백테스트 손해 -> 알림·모의만)
+        self.assertEqual(c["live"], {"enabled": True, "variant": "매집", "strategy": "CZ", "name": "🎯 C자리 +10"})   # 12/16 '매집 실전 해줘'
+        self.assertEqual(CV.pre_cfg(P), {"enabled": True, "live": True, "surge_min_pct": 30.0, "prefilter_pct": 3.0})   # 12/16 프리장 급등도 실전
         self.assertIn(c["live"]["variant"], [v["id"] for v in c["variants"]])
 
     def test_memory_from_quotes(self):
@@ -753,7 +754,8 @@ class BaseFlow(unittest.TestCase):
         self.px["ABC"] = 2.25
         self.step("09:57")                                                         # 거래대금 $500k 넘은 첫 봉 (09:54~09:57, 옆으로)
         self.assertEqual([p["v"] for p in self.cz.open], ["매집", "매집180", "매집넓게"])   # 기본 3시간은 거래량 기다림
-        self.assertEqual(self.q(), [])                                             # 실전 (기본 3시간) 신호 아님
+        (r,) = self.q()                                                            # 12/16 '매집 실전 해줘' -> 실전 신호 (시간 제한 없음)
+        self.assertEqual((r["tk"], r["entry"], r["variant"], r["plan"]["arm_within_min"]), ("ABC", "base", "매집", 0.0))
         f = self.cz.open[0]["feat"]
         self.assertEqual((f["entry"], f["near"], f["Ta"], f["volx"]), ("base", 2.27, 330.0, 1.0))
         self.assertIn("어제 $1.60→$3.00 급등 (31분) · 반값 $2.30 · 지지 330분 버팀 · 지지 +2.3% 에서 매집 매수", self.sent[-1])
