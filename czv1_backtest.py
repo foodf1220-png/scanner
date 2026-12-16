@@ -181,7 +181,10 @@ def trade(tk, k, prep, P, kind, cfg):
     L = min(L, B["l"][k])
     SL = CV.stop_of(E, L, P)
     ema = CV.ema_of(B["c"], int(P["ema_len"])) if kind == "ema" else None
-    X, why, tx = exit_sim(B, k + 1, E, SL, P, kind, ema)
+    if SL >= E:                                  # 12/16: 다음 봉 시가가 손절선 아래로 갭 -> 실전 (monitor) 처럼 바로 그 값에 매도
+        X, why, tx = E, "sl", B["t"][k + 1]       #   (전엔 손절가에 판 걸로 쳐서 +수익이 됐음)
+    else:
+        X, why, tx = exit_sim(B, k + 1, E, SL, P, kind, ema)
     ret = (X * (1 - slip(X)) * (1 - fee)) / (E * (1 + fee)) - 1
     return dict(tk=tk, t_sig=B["t"][k + 1], E=E, SL=SL, risk=(1 - SL / E) * 100, X=X, why=why, ret=ret * 100, t_out=tx,
                 hold=(tx - B["t"][k + 1]).total_seconds() / 60, peak=float(np.max(B["h"][k + 1:])) / E * 100 - 100)
