@@ -279,7 +279,7 @@ class RealConfig(unittest.TestCase):
                          [("기본180", None, None, 180, "13:00"), ("매집", "base", 5.0, None, None), ("매집180", "base", 5.0, 180, None),
                           ("매집넓게", "base", None, 180, None)])                 # 12/16 모의 = 실전 기본 3시간 (13시 마감) + 매집 3개
         self.assertEqual(P["min_price"], 1.0)                                      # 12/12 밤 전체 가격 -> '1달러 이상으로 바꿔줘'
-        self.assertEqual(c["live"], {"enabled": False, "variant": "기본180", "strategy": "CZ", "name": "🎯 C자리 +10"})  # 12/18 'C자리는 모의로'
+        self.assertEqual(c["live"], {"enabled": True, "variant": "매집넓게", "strategy": "CZ", "name": "🎯 C자리 +10"})  # 12/18 오후 '모의에 있던 C자리 실전으로' (모의 3일 유일 플러스)
         self.assertEqual(CV.pre_cfg(P), {"enabled": True, "live": False, "surge_min_pct": 30.0, "prefilter_pct": 3.0})  # 전날 급등만 실전
         self.assertIn(c["live"]["variant"], [v["id"] for v in c["variants"]])
 
@@ -755,7 +755,9 @@ class BaseFlow(unittest.TestCase):
         self.px["ABC"] = 2.25
         self.step("09:57")                                                         # 거래대금 $500k 넘은 첫 봉 (09:54~09:57, 옆으로)
         self.assertEqual([p["v"] for p in self.cz.open], ["매집", "매집180", "매집넓게"])   # 기본 3시간은 거래량 기다림
-        self.assertEqual(self.q(), [])                                             # 실전 = 기본 3시간 (12/16 22:4x 되돌림) -> 매집 봉은 실전 신호 아님
+        q = self.q()                                                               # 12/18 오후~ 실전 = 매집 넓게 -> 그 버전 신호 1줄
+        self.assertEqual([(x["strategy"], x["variant"], x["entry"], x["surge"], x["plan"]["arm_within_min"]) for x in q],
+                         [("CZ", "매집넓게", "base", "prev", 180.0)])
         f = self.cz.open[0]["feat"]
         self.assertEqual((f["entry"], f["near"], f["Ta"], f["volx"]), ("base", 2.27, 330.0, 1.0))
         self.assertIn("어제 $1.60→$3.00 급등 (31분) · 반값 $2.30 · 지지 330분 버팀 · 지지 +2.3% 에서 매집 매수", self.sent[-1])

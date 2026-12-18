@@ -81,10 +81,10 @@ class CloseEntry(Harness, unittest.TestCase):
         self.assertEqual(CFG["max_chase_pct"], 0.5)                                    # touch 로 바꿀 때 값
         self.assertIs(CFG["live_orders"], True)                                        # 다시 실전 (bot.env ACCEPT_STRATEGY=BF)
         self.assertEqual((CFG["position_pct"], CFG["max_positions"], CFG["max_total_pct"], CFG["min_cash_pct"],
-                          CFG["account_stop_pct"]), (50.0, 2, 100.0, 0.0, 5.0))          # 12/18 '최대 2종목 50대50' (깃발 + 반등), 하루 -5% 정지
+                          CFG["account_stop_pct"]), (50.0, 2, 100.0, 0.0, 5.0))          # 12/18 '최대 2종목 50대50' (깃발 + C자리), 하루 -5% 정지
         self.assertEqual((CFG["pb_min_bars"], CFG["pb_max_bars"]), (1, 5))
         self.assertEqual(FC.clk(W["buy_start"]), "09:30ET(23:30KST)")                # 한국 22:30 = 겨울엔 개장 전 -> 개장부터
-        self.assertEqual(FC.clk(W["buy_end"]), "11:00ET(01:00KST)")                  # 12/18 사용자: 본장 시작~1시까지
+        self.assertEqual(FC.clk(W["buy_end"]), "15:00ET(05:00KST)")                  # 12/18 오후 사용자 '깃발 ~05시 (예전 마감) 이걸로' (01:00 은 몇 시간만)
         self.assertEqual(FC.clk(W["flat"]), "15:30ET(05:30KST)")
 
     def test_no_buy_on_touch_waits_for_close(self):
@@ -136,15 +136,21 @@ class CloseEntry(Harness, unittest.TestCase):
         self.assertEqual(self.queue(), [])
 
     def test_buy_end_01_kst(self):
-        """12/18 사용자 '깃발은 본장 시작하고 1시까지만': 한국 01:00 (겨울 뉴욕 11:00) 전 돌파는 삼, 뒤 돌파는 안 삼 (예전 05:00)"""
-        self.poll("10:58:10", 2.005)
-        self.poll("10:58:58", 2.012)
-        self.poll("10:59:01", 2.02)
+        """12/18 '깃발은 본장 시작하고 1시까지만' 은 같은 날 오후에 05:00 으로 되돌림. 01:00 마감을 다시 쓰면 그 전 돌파는 삼, 뒤 돌파는 안 삼"""
+        W01 = FC.day_windows(D, dict(CFG, buy_end_kst="01:00"))
+        self.assertEqual(FC.clk(W01["buy_end"]), "11:00ET(01:00KST)")
+
+        def poll(t, p):
+            self.bot.toss.prices["KYNB"] = p
+            self.bot.hot(at(t), W01)
+        poll("10:58:10", 2.005)
+        poll("10:58:58", 2.012)
+        poll("10:59:01", 2.02)
         self.assertEqual(len(self.queue()), 1)
         self.bot.ready = {"KYNB": R(key="k2")}
-        self.poll("11:00:10", 2.005)
-        self.poll("11:00:58", 2.012)
-        self.poll("11:01:01", 2.02)
+        poll("11:00:10", 2.005)
+        poll("11:00:58", 2.012)
+        poll("11:01:01", 2.02)
         self.assertEqual(len(self.queue()), 1)
 
     def test_ema_vwap_check_still_applies(self):
@@ -187,9 +193,9 @@ class TouchEntry(Harness, unittest.TestCase):
         self.poll("10:00:12", 2.005)
         self.assertEqual(self.queue(), [])
         self.bot.ready = {"KYNB": R(key="k2")}
-        self.poll("11:00:02", 2.005)                                   # 한국 01:00 넘음 (12/18~)
+        self.poll("15:00:02", 2.005)                                   # 한국 05:00 넘음
         self.assertEqual(self.queue(), [])
-        self.poll("10:59:50", 2.005)
+        self.poll("14:59:50", 2.005)
         self.assertEqual(len(self.queue()), 1)
 
 

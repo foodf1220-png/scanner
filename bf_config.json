@@ -1,5 +1,6 @@
 {
   "_설명": {
+    "2026-12-18 오후 다시": "사용자 '깃발 ~05시 혼자 (예전 마감) +6.5% 이걸로' -> buy_end_kst 05:00 으로 되돌림 (01:00 백테스트: 22건 -0.47%/거래 · 계좌 -5.9%, 05:00: 47건 +0.55% · +6.5%). 2종목 x 50% 는 그대로",
     "2026-12-18 실전 개편": "사용자 '실전 깃발은 본장 시작~1시까지 · C자리는 모의로 · 모의 반등을 실전으로 · 최대 2종목 50대50'. 깃발 buy_end_kst 01:00 · position_pct 50 · max_positions 2 (서버 bot.env POSITION_PCT=50 MAX_POSITIONS=2 ACCEPT_STRATEGY=BF,VW). 깃발 익절·손절 +5/-5 · 시간 청산 없음 · 하루 -5% 멈춤 그대로",
     "trading_mode / live_trading_enabled": "기본 paper (백테스트·모의). 실계좌 주문은 연결돼 있지 않고, live_trading_enabled 를 직접 true 로 바꾸기 전에는 절대 주문 안 함",
     "min_price / max_price / min_change_pct / min_rvol / rvol_days": "검색기: 주가 $0.5~20, 전일 대비 +10%, RVOL 3배 (최근 14거래일 같은 시각 누적 거래량 평균 대비)",
@@ -69,7 +70,7 @@
   "allow_reentry": true,
   "buy_start_et": "09:31",
   "buy_start_kst": "22:30",
-  "buy_end_kst": "01:00",
+  "buy_end_kst": "05:00",
   "buy_end_et": "15:30",
   "flatten_before_close_min": 10,
   "force_exit_kst": "05:30",
