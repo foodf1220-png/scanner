@@ -22,7 +22,8 @@ OLD4 = [{"id": "기본", "name": "기본", "pa": "stop", "tp_pct": 10.0, "sl_pct
         {"id": "매수세", "name": "매수세", "pa": "buy", "tp_pct": 10.0, "sl_pct": 10.0, "hold_min": 0},
         {"id": "기본180", "name": "기본 3시간", "pa": "stop", "arm_within_min": 180, "tp_pct": 10.0, "sl_pct": 10.0, "hold_min": 0},
         {"id": "매수세180", "name": "매수세 3시간", "pa": "buy", "arm_within_min": 180, "tp_pct": 10.0, "sl_pct": 10.0, "hold_min": 0}]
-CFG4 = dict(CFG, cz=dict(CFG["cz"], variants=OLD4, live=dict(CFG["cz"]["live"], variant="기본180"),   # 12/12~12/16 실전 = 기본 3시간
+CFG4 = dict(CFG, cz=dict(CFG["cz"], variants=OLD4, live=dict(CFG["cz"]["live"], variant="기본180", enabled=True),   # 12/18~ 실전 꺼짐 -> 흐름 시험은 켠 걸로
+                            # 12/12~12/16 실전 = 기본 3시간
                           pre=dict(CFG["cz"]["pre"], live=False)))
 P0 = dict(CV.CV_DEFAULTS)
 D, T = "2026-12-01", "2026-12-02"
@@ -278,7 +279,7 @@ class RealConfig(unittest.TestCase):
                          [("기본180", None, None, 180, "13:00"), ("매집", "base", 5.0, None, None), ("매집180", "base", 5.0, 180, None),
                           ("매집넓게", "base", None, 180, None)])                 # 12/16 모의 = 실전 기본 3시간 (13시 마감) + 매집 3개
         self.assertEqual(P["min_price"], 1.0)                                      # 12/12 밤 전체 가격 -> '1달러 이상으로 바꿔줘'
-        self.assertEqual(c["live"], {"enabled": True, "variant": "기본180", "strategy": "CZ", "name": "🎯 C자리 +10"})   # 12/16 22:4x '적용해서 오늘 보자'
+        self.assertEqual(c["live"], {"enabled": False, "variant": "기본180", "strategy": "CZ", "name": "🎯 C자리 +10"})  # 12/18 'C자리는 모의로'
         self.assertEqual(CV.pre_cfg(P), {"enabled": True, "live": False, "surge_min_pct": 30.0, "prefilter_pct": 3.0})  # 전날 급등만 실전
         self.assertIn(c["live"]["variant"], [v["id"] for v in c["variants"]])
 
@@ -771,7 +772,7 @@ class BaseFlow(unittest.TestCase):
 
     def test_live_switched_to_base(self):
         """사용자가 실전도 매집으로 하라면 live.variant = 매집: 알림 문구 · 실전 신호 (entry base, near)"""
-        self.L.cz_live = dict(self.L.cz_live, variant="매집")
+        self.L.cz_live = dict(CFG["cz"]["live"], enabled=True, variant="매집")       # 12/18~ 진짜 설정은 C자리 실전 꺼짐
         self.L.check = False
         self.prep()
         (n,) = self.q(notice=True)

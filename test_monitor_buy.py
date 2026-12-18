@@ -516,6 +516,67 @@ class CZLive(unittest.TestCase):
         self.assertTrue(self.sent[-1].startswith("🔴 <b>손절</b> · 🎯 C자리 · <b>CODX</b> <b>-10.2%</b>"), self.sent[-1])
 
 
+TWO_ENV = dict(EXIT_MODE="pct", TP_PCT="5", SL_PCT="5", MAX_HOLD_MIN="0", TP_PCT_VW="4", SL_PCT_VW="6", MAX_HOLD_MIN_VW="60",
+               FEE_PCT="0", BE_TRIGGER_PCT="1000", ACCEPT_STRATEGY="BF,VW", MAX_POSITIONS="2", POSITION_PCT="50",
+               CASH_RESERVE_PCT="0", FORCE_EXIT_KST="05:30", ACCOUNT_STOP_PCT="5", BUY_END_KST_BF="01:00")   # 12/18 서버 bot.env
+
+
+class TwoLive(unittest.TestCase):
+    """12/18 사용자 '실전 = 깃발 (1시까지) + 반등 · C자리는 모의로 · 최대 2종목 50대50': 두 전략 익절·손절·보유 시간이 달라
+    bot.env 전략별 키 (TP_PCT_VW ...) 를 monitor·bot 이 같이 씀. 깃발은 공통 키 (+5/-5 · 시간 청산 없음)"""
+
+    def setUp(self):
+        self._env = {k: os.environ.get(k) for k in TWO_ENV}
+        os.environ.update(TWO_ENV)
+        import bot
+        import monitor
+        self.B, self.M = importlib.reload(bot), importlib.reload(monitor)
+
+    def tearDown(self):
+        for k, v in self._env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        import bot
+        import monitor
+        importlib.reload(bot), importlib.reload(monitor)
+
+    def test_names_and_strategy_line(self):
+        self.assertEqual((self.B.strat_name("BF"), self.B.strat_name("VW")), ("🚩 깃발 +5", "😊 반등 +4"))
+        self.assertEqual(self.B.strategy_line(), "실전 🚩 깃발 +5 · 익절 +5% / 손절 -5% · 새 매수 한국 01:00 까지\n"
+                                                 "실전 😊 반등 +4 · 익절 +4% / 손절 -6% · 최대 60분")
+
+    def test_signal_cards_use_own_exits(self):
+        t = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        vw = dict(strategy="VW", tk="NXL", px=2.0, t_detect=t, dist_sigma=2.6, gap=15.0)
+        self.assertEqual(self.B.signal_text(vw).split("\n")[1:], ["VWAP 아래 2.6σ 반등 · 갭 +15%", "익절 +4% $2.08 · 손절 -6% $1.88 · 최대 60분"])
+        bf = dict(strategy="BF", tk="KYNB", px=2.0, t_detect=t, trigger=2.0, pole_pct=8.0, pb_bars=2)
+        self.assertEqual(self.B.signal_text(bf).split("\n")[2], "익절 +5% $2.10 · 손절 -5% $1.90")
+
+    def test_levels_and_hold_by_strategy(self):
+        M = self.M
+        self.assertEqual(M.levels_for({"signal_low": 2.0, "source": "BF"}, 2.40), (2.28, 2.52))
+        self.assertEqual(M.levels_for({"source": "VW"}, 2.40), (2.26, 2.50))          # 2.40 x 0.94 = 2.256 · x 1.04 = 2.496
+        self.assertEqual((M.hold_for({"source": "VW"}), M.hold_for({"source": "BF"}), M.hold_for({})), (60.0, 0.0, 0.0))
+        self.assertEqual((M.exit_label("time", "", 60.0), M.exit_label("acct")), ("시간 청산 (60분)", "계좌 -5% 청산"))
+
+    def test_fill_text_time_exit_only_for_vw(self):
+        M = self.M
+        now = M.datetime.now(M.timezone.utc)
+        M.flatten_time = lambda n: now + M.timedelta(minutes=300)
+        dead = now + M.timedelta(minutes=60)
+        vw = M.fill_text("NXL", 2.40, 100, 100, 100, (2.26, 2.50), now.isoformat(), None, "VW", hold=60.0)
+        self.assertTrue(vw.endswith(f"{dead.astimezone(M.KST):%H:%M} 시간 청산"))
+        bf = M.fill_text("KYNB", 2.40, 100, 100, 100, (2.28, 2.52), now.isoformat(), None, "BF", hold=0.0)
+        self.assertTrue(bf.endswith("전량 청산"))
+
+    def test_half_and_half(self):
+        self.assertEqual(self.B.account_plan(1000.0, {})["amount"], 500.0)
+        held = {"KYNB": dict(status="OPEN", budget=500.0)}
+        self.assertEqual(self.B.account_plan(500.0, held)["amount"], 500.0)          # 두 번째 = 남은 돈 (monitor 가 3% 남기고 주문)
+
+
 if __name__ == "__main__":
     try:
         unittest.main(verbosity=1)

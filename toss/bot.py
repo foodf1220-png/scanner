@@ -7,6 +7,8 @@ bot.py - 토스 자동매수 봇 (실전 신호 → 자동 승인 → monitor.py
      2026-12-11~ 실전 = 😊 반등 +4 (A 바닥 반등, vw_live.py, strategy=VW, bot.env ACCEPT_STRATEGY=VW). Bull Flag 는 모의로 감 (이 파일에 안 씀)
      2026-12-12~ 🚩 깃발 +5 (bf_live.py, strategy=BF). 12/12 밤~ 🎯 C자리 +10 도 같이 (vw_live.py, strategy=CZ, ACCEPT_STRATEGY=BF,CZ,
      종목당 25% · 최대 4종목). C자리 청산 요청 strategy=CZ_EXIT (+10% 뒤 3분봉 음봉 · 3시간) -> 그 포지션에 close_req 표시 -> monitor.py 매도
+     2026-12-18~ 실전 = 🚩 깃발 (새 매수 한국 01:00 까지) + 😊 반등 (ACCEPT_STRATEGY=BF,VW · 2종목 x 50%). C자리는 모의로.
+     두 전략 익절·손절·보유 시간이 달라 bot.env 전략별 키 (TP_PCT_VW · SL_PCT_VW · MAX_HOLD_MIN_VW) 우선 - monitor.py 도 같은 규칙
      감시 알림 strategy=NOTICE (src BF/CZ, 받는 전략만): 👀 감시 추가 · ⏳ 매수 대기 문구를 그대로 실전 텔레그램에
      알림 (12/12 밤 가독성): 신호 카드 (제목 · 이유 · 익절/손절 계획) + 자동 매수 한 줄 -> ✅ 체결 -> 결과
      알림 (12/11 가독성): 신호 두 줄 (전략 · 종목 가격 · 시각 / 이유) + 자동 매수 한 줄 (금액 · 비중 · 주수 · 자리)
@@ -232,39 +234,47 @@ def account_plan(buying_power, positions):
                 amount=round(max(0.0, min(per_stock, spendable)), 2))
 
 
+def senv(key, code):
+    """전략별 값 (12/18 실전 = 🚩 깃발 + 😊 반등 동시): bot.env KEY_전략 (예 TP_PCT_VW) 있으면 그 값, 없으면 공통 KEY.
+    monitor.py senv 와 같은 규칙 (알림 문구 = 실제로 거는 값)"""
+    v = (os.environ.get(f"{key}_{code}") or "").strip() if code else ""
+    return v or os.environ.get(key)
+
+
 def strat_name(code):
-    """전략 이름 (12/11 사용자: 한눈에 - 이모지 + 두 글자 + 익절 %). 실전으로 받는 전략이면 bot.env TP_PCT 를 붙임 -> '😊 반등 +4'"""
+    """전략 이름 (12/11 사용자: 한눈에 - 이모지 + 두 글자 + 익절 %). 실전으로 받는 전략이면 그 전략 익절 % 를 붙임 -> '😊 반등 +4'"""
     name = STRATEGY_NAME.get(code, code)
     if code == "CZ":                                          # C자리는 bot.env TP_PCT 와 무관 (+10% 뒤 음봉)
         return f"{name} +{float(CZ_ARM_PCT):g}"
-    tp = os.environ.get("TP_PCT")
+    tp = senv("TP_PCT", code)
     if code in ACCEPT and tp and os.environ.get("EXIT_MODE", "fl").lower() == "pct":
         name += f" +{float(tp):g}"
     return name
 
 
 def strategy_line():
-    """실전 전략 · 익절·손절·최대 보유 (서버 bot.env - monitor.py 가 쓰는 값 그대로). C자리는 따로 (청산 방식이 다름)"""
-    base = sorted(ACCEPT - {"CZ"})
+    """실전 전략마다 한 줄: 익절·손절·최대 보유 (서버 bot.env - monitor.py 가 쓰는 값 그대로, 전략별 KEY_전략 우선)
+    · 깃발 새 매수 마감 (bot.env BUY_END_KST_BF - 알림용, 실제 마감은 bf_config). C자리는 따로 (청산 방식이 다름)"""
     parts = []
-    if base:
-        names = " + ".join(strat_name(a) for a in base)
-        tp, sl = os.environ.get("TP_PCT"), os.environ.get("SL_PCT")
-        hold = float(os.environ.get("MAX_HOLD_MIN") or 0)
-        ex = f" · 익절 +{tp}% / 손절 -{sl}%" if os.environ.get("EXIT_MODE", "fl").lower() == "pct" and tp and sl else ""
-        parts.append(f"{names}{ex}" + (f" · 최대 {hold:g}분" if hold else ""))
+    for a in sorted(ACCEPT - {"CZ"}):
+        tp, sl = senv("TP_PCT", a), senv("SL_PCT", a)
+        hold = float(senv("MAX_HOLD_MIN", a) or 0)
+        ex = f" · 익절 +{float(tp):g}% / 손절 -{float(sl):g}%" if os.environ.get("EXIT_MODE", "fl").lower() == "pct" and tp and sl else ""
+        end = (os.environ.get(f"BUY_END_KST_{a}") or "").strip()
+        parts.append(f"{strat_name(a)}{ex}" + (f" · 최대 {hold:g}분" if hold else "") + (f" · 새 매수 한국 {end} 까지" if end else ""))
     if "CZ" in ACCEPT:
         parts.append(f"{strat_name('CZ')} · 손절 지지 -{float(CZ_SL_BUFFER_PCT):g}% (최대 -10%) · +{float(CZ_ARM_PCT):g}% 뒤 3분봉 첫 음봉"
                      " (시간 정리는 신호마다)")                      # 12/16 매집 = 시간 제한 없음, 기본 3시간 = 3시간 (신호 카드에 표시)
     return "\n".join("실전 " + p for p in parts)
 
 
-def pct_plan(px):
-    """깃발·반등 (bot.env pct 모드 = monitor.py 가 실제로 거는 값): 익절 +5% ($) · 손절 -5% ($) · 최대 N분. 가격은 신호가 기준 (실제는 체결가)"""
-    tp, sl = os.environ.get("TP_PCT"), os.environ.get("SL_PCT")
+def pct_plan(px, code=None):
+    """깃발·반등 (bot.env pct 모드 = monitor.py 가 실제로 거는 값, 전략별 KEY_전략 우선): 익절 +5% ($) · 손절 -5% ($) · 최대 N분.
+    가격은 신호가 기준 (실제는 체결가)"""
+    tp, sl = senv("TP_PCT", code), senv("SL_PCT", code)
     if os.environ.get("EXIT_MODE", "fl").lower() != "pct" or not tp or not sl:
         return "익절·손절은 체결 후 알림"
-    tp, sl, hold = float(tp), float(sl), float(os.environ.get("MAX_HOLD_MIN") or 0)
+    tp, sl, hold = float(tp), float(sl), float(senv("MAX_HOLD_MIN", code) or 0)
     return (f"익절 +{tp:g}% {money(px * (1 + tp / 100))} · 손절 -{sl:g}% {money(px * (1 - sl / 100))}"
             + (f" · 최대 {hold:g}분" if hold else ""))
 
@@ -286,12 +296,12 @@ def signal_text(s):
             lines.append(f"{lim / 60:g}시간 안에 +{float(p.get('need_pct') or arm):g}% 못 가면 정리")
     elif s.get("dist_sigma") is not None:                    # 😊 반등 (vw_live.py A)
         lines.append(f"VWAP 아래 {s['dist_sigma']:.1f}σ 반등 · 갭 +{s.get('gap') or 0:.0f}%")
-        lines.append(pct_plan(px))
+        lines.append(pct_plan(px, s.get("strategy")))
     elif s.get("trigger"):                                   # 🚩 깃발 = Bull Flag (bf_live.py)
         brk = f"기준가 {money(s['trigger'])} 돌파" + (f" (1분봉 {money(s['close_px'])} 마감 확인)" if s.get("close_px") else "")
         lines.append(f"{brk} · 깃대 +{s.get('pole_pct', 0):.1f}% · 눌림 {s.get('pb_bars', 0)}봉"
                      + (f" · 오늘 +{s['chg']:.0f}%" if s.get("chg") else ""))
-        lines.append(pct_plan(px))
+        lines.append(pct_plan(px, s.get("strategy")))
     return "\n".join(lines)
 
 

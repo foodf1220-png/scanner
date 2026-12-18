@@ -177,7 +177,7 @@ class Core(unittest.TestCase):
         12/12 사용자 '전에 Bull Flag 로' -> enabled false (실전 신호 안 냄, 모의 A 는 그대로). 다시 켜면 bot.env 도 VW 값으로"""
         L = CFG["live"]
         self.assertEqual((L["enabled"], L["strategy"], L["name"], L["tp_pct"], L["sl_pct"], L["hold_min"], VC.sigma_of(L, P),
-                          L["filter"]), (False, "VW", "😊 반등 +4", 4.0, 6.0, 60, 2.5, {"min_sigma_pct": 2.0}))
+                          L["filter"]), (True, "VW", "😊 반등 +4", 4.0, 6.0, 60, 2.5, {"min_sigma_pct": 2.0}))   # 12/18 '모의 반등을 실전으로'
         self.assertEqual(VL.QUEUE, os.path.join(FC.STATE_DIR, "fl_signal_queue.jsonl"))
 
     def test_name_shows_tp(self):

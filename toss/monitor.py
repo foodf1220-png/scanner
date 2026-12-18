@@ -157,14 +157,33 @@ def fmt_px(p):
     return f"{p:.2f}" if p >= 1 else f"{p:.4f}"
 
 
-def exit_levels(E, L):
+def senv(key, src, default):
+    """전략별 값 (12/18 사용자: 실전 = 🚩 깃발 + 😊 반등 동시 - 익절·손절·보유 시간이 다름): bot.env 에 KEY_전략
+    (예 TP_PCT_VW=4) 가 있으면 그 값, 없으면 공통 KEY 값 (default)"""
+    v = (os.environ.get(f"{key}_{src}") or "").strip() if src else ""
+    return float(v) if v else default
+
+
+def pct_for(pos):
+    """이 포지션 전략의 (익절 %, 손절 %)"""
+    src = (pos or {}).get("source")
+    return senv("TP_PCT", src, TP_PCT), senv("SL_PCT", src, SL_PCT)
+
+
+def hold_for(pos):
+    """이 포지션 전략의 최대 보유 분 (0 = 끔)"""
+    return senv("MAX_HOLD_MIN", (pos or {}).get("source"), MAX_HOLD_MIN)
+
+
+def exit_levels(E, L, tp=None, sl=None):
     """(손절, 익절) - 수수료 보정: 손절은 FEE_PCT 만큼 매수가 쪽으로 당기고, 익절은 더함
     fl : 손절 = E - D/3 + 수수료, 익절 = E + D + 수수료 (D = E - 눌림 저점 L)
-    pct: 손절 = E x (1 - 3% + 0.2%), 익절 = E x (1 + 5% + 0.2%)
+    pct: 손절 = E x (1 - 3% + 0.2%), 익절 = E x (1 + 5% + 0.2%)  (tp·sl = 전략별 %, 없으면 TP_PCT·SL_PCT)
     계산 불가(L 없음·체결가가 저점 이하)면 None"""
     fee = E * FEE_PCT / 100
+    tp, sl = (TP_PCT if tp is None else tp), (SL_PCT if sl is None else sl)
     if EXIT_MODE == "pct":
-        sl_raw, tp_raw = E * (1 - SL_PCT / 100) + fee, E * (1 + TP_PCT / 100) + fee
+        sl_raw, tp_raw = E * (1 - sl / 100) + fee, E * (1 + tp / 100) + fee
     else:
         if not L or E <= float(L):
             return None
@@ -189,7 +208,7 @@ def levels_for(pos, E):
     """(손절, 익절) - C자리는 (max(지지 L -1%, 체결가 -10%), None) = 익절 조건주문 없음 (청산은 CZ_EXIT). 그 밖은 exit_levels"""
     p = cz_plan(pos)
     if not p:
-        return exit_levels(E, pos.get("signal_low"))
+        return exit_levels(E, pos.get("signal_low"), *pct_for(pos))
     SL = round_near(max(float(p["L"]) * (1 - float(p.get("sl_buffer_pct", 3)) / 100), E * (1 - float(p.get("max_risk_pct", 10)) / 100)))
     return (SL, None) if SL < E else None
 
@@ -601,7 +620,7 @@ def handle_pending(token, symbol, pos):
     update_position(symbol, expect="PENDING", **upd)
     log(f"{symbol} 체결 완료 {filled:g}주 @ ${buy_price:.4f}")
     send_message(pos["chat_id"], fill_text(symbol, E, filled, int(pos.get("order_qty") or 0), int(pos.get("first_qty") or 0),
-                                           lv, upd["filled_at"], cz_plan(pos), pos.get("source")))
+                                           lv, upd["filled_at"], cz_plan(pos), pos.get("source"), hold=hold_for(pos)))
     manage_open(token, symbol, dict(pos, **upd))
 
 
@@ -627,7 +646,7 @@ def tag(pos):
     return f"{t} · " if t else ""
 
 
-def fill_text(symbol, E, qty, ordered, first_qty, lv, filled_at, cz=None, src=None):
+def fill_text(symbol, E, qty, ordered, first_qty, lv, filled_at, cz=None, src=None, hold=None):
     """체결 알림 (12/11 가독성): 체결가·수량·금액 / 익절·손절가 · 언제 청산되는지. src = 전략 (BF/CZ) 이면 제목에 이름
     C자리 (cz = plan, 12/12 밤 세 줄): 손절 · +10% 가격 닿고 3분봉 첫 음봉에 익절 / N시간 정리 · 전량 청산 시각"""
     note = [f"주문 {ordered}주 중 일부"] if ordered and qty < ordered else []
@@ -647,15 +666,16 @@ def fill_text(symbol, E, qty, ordered, first_qty, lv, filled_at, cz=None, src=No
         ex.append(f"늦어도 {flat.astimezone(KST):%H:%M} 전량 청산")
         return "\n".join(lines + [" · ".join(ex)])
     ex = [f"익절 ${fmt_px(lv[1])} ({pct1(E, lv[1])}) · 손절 ${fmt_px(lv[0])} ({pct1(E, lv[0])})"] if lv else []
-    dead = datetime.fromisoformat(filled_at) + timedelta(minutes=MAX_HOLD_MIN) if MAX_HOLD_MIN else None
+    hold = MAX_HOLD_MIN if hold is None else hold                    # 전략별 (hold_for) - 반등 60분 · 깃발 없음
+    dead = datetime.fromisoformat(filled_at) + timedelta(minutes=hold) if hold else None
     ex.append(f"{dead.astimezone(KST):%H:%M} 시간 청산" if dead and dead < flat else f"{flat.astimezone(KST):%H:%M} 전량 청산")
     if BE_TRIGGER_PCT < 100:
         ex.append(f"+{BE_TRIGGER_PCT:g}% 가면 본전 손절")
     return "\n".join(lines + [" · ".join(ex)])
 
 
-def exit_label(kind, why=""):
-    return {"tp": "익절", "sl": "손절", "be": "본전 손절", "time": f"시간 청산 ({MAX_HOLD_MIN:g}분)",
+def exit_label(kind, why="", hold=None):
+    return {"tp": "익절", "sl": "손절", "be": "본전 손절", "time": f"시간 청산 ({MAX_HOLD_MIN if hold is None else hold:g}분)",
             "acct": f"계좌 -{ACCOUNT_STOP_PCT:g}% 청산", "flat": why or "전량 청산",
             "cz_red": "3분봉 음봉 청산", "cz_time": "시간 정리 (+10% 못 감)"}.get(kind, "청산")
 
@@ -664,7 +684,7 @@ def exit_report(symbol, pos, px, kind, how):
     """청산 결과 알림 - 첫 줄에 결과(🟢 수익 / 🔴 손실, 사유, 수익률, 금액), 아래에 매수→매도 · 보유 시간 · 오늘 실현 손익"""
     E, q = float(pos.get("buy_price") or 0), float(pos.get("quantity") or 0)
     d = add_realized(symbol, pos, px)
-    label = exit_label(kind, pos.get("close_reason") or "")
+    label = exit_label(kind, pos.get("close_reason") or "", hold_for(pos))
     held = ""
     if pos.get("filled_at"):
         held = f" · {(datetime.now(timezone.utc) - datetime.fromisoformat(pos['filled_at'])).total_seconds() / 60:.0f}분"
@@ -714,10 +734,11 @@ def manage_open(token, symbol, pos):
     cz = cz_plan(pos)
     if cz and pos.get("close_req"):                                # C자리 청산 요청 (vw_live -> bot.py)
         return start_close(token, symbol, pos, pos.get("close_req_why") or "C자리 청산", kind=pos["close_req"])
-    if MAX_HOLD_MIN and not cz and pos.get("filled_at"):          # 진입 후 60분 지나면 시장가 청산 (C자리는 따로)
+    hold = hold_for(pos)                                          # 전략별 (반등 60분 · 깃발 없음)
+    if hold and not cz and pos.get("filled_at"):                  # 진입 후 N분 지나면 시장가 청산 (C자리는 따로)
         held = (datetime.now(timezone.utc) - datetime.fromisoformat(pos["filled_at"])).total_seconds() / 60
-        if held >= MAX_HOLD_MIN:
-            return start_close(token, symbol, pos, f"진입 {MAX_HOLD_MIN:g}분 경과", kind="time")
+        if held >= hold:
+            return start_close(token, symbol, pos, f"진입 {hold:g}분 경과", kind="time")
 
     SL, TP = pos.get("SL"), pos.get("TP")
     if SL is None or (TP is None and not cz):
@@ -769,12 +790,13 @@ def manage_open(token, symbol, pos):
     if not pos.get("exits_announced") and new and TP is not None:
         update_position(symbol, exits_announced=True)
         flat = flatten_time(datetime.now(ET))
-        basis = (f"눌림 저점 ${fmt_px(float(pos['signal_low']))} 기준 3:1" if EXIT_MODE != "pct" else f"-{SL_PCT:g}% / +{TP_PCT:g}%")
+        tp_p, sl_p = pct_for(pos)
+        basis = (f"눌림 저점 ${fmt_px(float(pos['signal_low']))} 기준 3:1" if EXIT_MODE != "pct" else f"-{sl_p:g}% / +{tp_p:g}%")
         send_message(pos["chat_id"],
                      f"🛡 {b(symbol)} 손절·익절 등록 ({basis}" + (f", 수수료 {FEE_PCT:g}% 보정" if FEE_PCT else "") + f")\n\n매수가 ${E:.2f}\n"
                      f"손절 ${fmt_px(SL)} ({pnl_text(E, SL)}) · 익절 ${fmt_px(TP)} ({pnl_text(E, TP)})\n"
                      + (f"+{BE_TRIGGER_PCT:g}% 오르면 손절을 매수가+수수료로 올림 (브레이크이븐)\n" if BE_TRIGGER_PCT < 100 else "")
-                     + (f"진입 {MAX_HOLD_MIN:g}분이 지나면 시장가 청산\n" if MAX_HOLD_MIN else "")
+                     + (f"진입 {hold:g}분이 지나면 시장가 청산\n" if hold else "")
                      + f"늦어도 뉴욕 {flat:%H:%M} (한국 {flat.astimezone(KST):%H:%M}) 에 시장가 청산")
     if failed and not pos.get("exits_fail_alerted"):
         update_position(symbol, exits_fail_alerted=True)
