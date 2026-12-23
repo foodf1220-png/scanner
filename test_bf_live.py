@@ -79,7 +79,7 @@ class CloseEntry(Harness, unittest.TestCase):
         self.assertEqual((CFG["entry_mode"], CFG["close_chase_pct"], CFG["tp_pct"], CFG["sl_pct"], CFG["max_hold_min"]),
                          ("close", 1.5, 5.0, 5.0, 0))
         self.assertEqual(CFG["max_chase_pct"], 0.5)                                    # touch 로 바꿀 때 값
-        self.assertIs(CFG["live_orders"], True)                                        # 다시 실전 (bot.env ACCEPT_STRATEGY=BF)
+        self.assertIs(CFG["live_orders"], False)                                       # 12/23 '실전매매 중단' (12/12~12/22 실전)
         self.assertEqual((CFG["position_pct"], CFG["max_positions"], CFG["max_total_pct"], CFG["min_cash_pct"],
                           CFG["account_stop_pct"]), (50.0, 2, 100.0, 0.0, 5.0))          # 12/18 '최대 2종목 50대50' (깃발 + C자리), 하루 -5% 정지
         self.assertEqual((CFG["pb_min_bars"], CFG["pb_max_bars"]), (1, 5))
@@ -217,7 +217,7 @@ class Routing(Harness, unittest.TestCase):
         return [json.loads(x) for x in open(path, encoding="utf-8")] if os.path.exists(path) else []
 
     def test_bf_goes_to_paper_file_only(self):
-        self.assertIs(self.bot.is_live(), True)                         # 12/12~ 실전 설정
+        self.assertIs(self.bot.is_live(), False)                        # 12/23~ 실전 중단 설정
         self.bot.c = dict(self.bot.c, live_orders=False)
         self.assertIs(self.bot.is_live(), False)
         self.bot.emit("KYNB", R(), 2.005, at("10:00:12"), src="토스", W=W)
@@ -230,6 +230,10 @@ class Routing(Harness, unittest.TestCase):
 
 class Notices(Harness, unittest.TestCase):
     """12/12 밤 사용자 '장시작하고 Bull Flag 감시 종목 생기면 바로바로 알람': 신호 파일 strategy=NOTICE -> bot.py 🔴"""
+
+    def setUp(self):
+        Harness.setUp(self)
+        self.bot.c = dict(self.bot.c, live_orders=True)                  # 🔴 알림은 실전일 때만 (12/23~ 진짜 설정은 실전 꺼짐)
 
     def notes(self):
         return [json.loads(x) for x in open(BL.QUEUE, encoding="utf-8")] if os.path.exists(BL.QUEUE) else []

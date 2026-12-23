@@ -1,5 +1,6 @@
 {
   "_설명": {
+    "2026-12-23 실전 중단": "사용자 '실전매매 승률이 안좋아서 실전매매 중단' -> live_orders false (깃발 신호는 bf_signals.jsonl 로만, 실전 신호 파일에 안 씀). 서버 bot.service 정지·비활성, bot.env ACCEPT_STRATEGY 비움 · LIVE_ORDERS=false. 모의 🚩 깃발 (research) 은 그대로",
     "2026-12-18 오후 다시": "사용자 '깃발 ~05시 혼자 (예전 마감) +6.5% 이걸로' -> buy_end_kst 05:00 으로 되돌림 (01:00 백테스트: 22건 -0.47%/거래 · 계좌 -5.9%, 05:00: 47건 +0.55% · +6.5%). 2종목 x 50% 는 그대로",
     "2026-12-18 실전 개편": "사용자 '실전 깃발은 본장 시작~1시까지 · C자리는 모의로 · 모의 반등을 실전으로 · 최대 2종목 50대50'. 깃발 buy_end_kst 01:00 · position_pct 50 · max_positions 2 (서버 bot.env POSITION_PCT=50 MAX_POSITIONS=2 ACCEPT_STRATEGY=BF,VW). 깃발 익절·손절 +5/-5 · 시간 청산 없음 · 하루 -5% 멈춤 그대로",
     "trading_mode / live_trading_enabled": "기본 paper (백테스트·모의). 실계좌 주문은 연결돼 있지 않고, live_trading_enabled 를 직접 true 로 바꾸기 전에는 절대 주문 안 함",
@@ -30,7 +31,7 @@
   },
   "trading_mode": "paper",
   "live_trading_enabled": false,
-  "live_orders": true,
+  "live_orders": false,
   "capital": 10000.0,
   "min_price": 0.5,
   "max_price": 20.0,

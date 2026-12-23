@@ -276,10 +276,13 @@ class RealConfig(unittest.TestCase):
                           P["arm_pct"], P["sl_buffer_pct"], P["max_risk_pct"], P["max_entries_per_ticker"]),
                          (30.0, 50.0, 3, 1.2, 1.0, "red1", 10.0, 3.0, 10.0, 1))   # 12/12 밤 손절 지지 -1 -> -3%
         self.assertEqual([(v["id"], v.get("entry"), v.get("base_near_pct"), v.get("arm_within_min"), v.get("buy_end_et")) for v in c["variants"]],
-                         [("기본180", None, None, 180, "13:00"), ("매집", "base", 5.0, None, None), ("매집180", "base", 5.0, 180, None),
-                          ("매집넓게", "base", None, 180, None)])                 # 12/16 모의 = 실전 기본 3시간 (13시 마감) + 매집 3개
+                         [("기본180", None, None, 180, "13:00"), ("넓게20", "base", None, 240, "13:00")])
+        # 12/23 '모의에 추가해서 지켜보자 겹치는거 지우고': 모의 = 기본 3시간 + 매집 넓게 +20 (같은 매집 진입인 매집 · 매집 3시간 · 매집 넓게는 지움)
+        w = c["variants"][1]
+        self.assertEqual((w["name"], w["prev_only"], w["exit"], w["arm_pct"], w["base_hold_min"], w["base_green"]),
+                         ("매집 넓게 +20", True, "tp", 20.0, 30, False))
         self.assertEqual(P["min_price"], 1.0)                                      # 12/12 밤 전체 가격 -> '1달러 이상으로 바꿔줘'
-        self.assertEqual(c["live"], {"enabled": True, "variant": "매집넓게", "strategy": "CZ", "name": "🎯 C자리 +10"})  # 12/18 오후 '모의에 있던 C자리 실전으로' (모의 3일 유일 플러스)
+        self.assertEqual(c["live"], {"enabled": False, "variant": "기본180", "strategy": "CZ", "name": "🎯 C자리 +10"})  # 12/23 '실전매매 중단' (버전은 실전 코드가 지원하는 기본180)
         self.assertEqual(CV.pre_cfg(P), {"enabled": True, "live": False, "surge_min_pct": 30.0, "prefilter_pct": 3.0})  # 전날 급등만 실전
         self.assertIn(c["live"]["variant"], [v["id"] for v in c["variants"]])
 
@@ -730,10 +733,14 @@ class PreFlow(unittest.TestCase):
         self.assertEqual((list(self.cz.mem), self.pre_screens), (["ABC"], []))
 
 
+MAEJIP = dict(id="매집", name="매집", entry="base", base_hold_min=30, base_near_pct=5.0, base_green=True, tp_pct=10.0, sl_pct=10.0, hold_min=0)
+
+
 class BaseFlow(unittest.TestCase):
-    """12/16 사용자 'C자리 매집으로 바꿔줘': 진짜 설정 (모의 = 기본 3시간 + 매집 3버전). 매집 버전은 거래량 봉을 안 기다리고
-    지지 (2.20, 어제 10:57) 가 30분 넘게 버틴 반값 아래 옆으로 기는 봉에서 삼. 실전은 기본 3시간 그대로 (매집으로 바꾸면 매집 신호). 임시 파일만"""
-    f, prep, step, q, live = Flow.f, Flow.prep, Flow.step, LiveCZ.q, LiveCZ.live
+    """12/16 사용자 'C자리 매집으로 바꿔줘' -> 12/23 진짜 설정 = 모의 기본 3시간 + 매집 넓게 +20 (실전 꺼짐). 매집 진입은 거래량 봉을 안 기다리고
+    지지 (2.20, 어제 10:57) 가 30분 넘게 버틴 반값 아래 옆으로 기는 봉에서 삼. 매집 넓게 +20 = 어제 급등만 · +20% 닿으면 바로 익절 ·
+    4시간 안에 못 가면 정리 (12/23 백테스트). 임시 파일만"""
+    f, prep, step, q, live, rows = Flow.f, Flow.prep, Flow.step, LiveCZ.q, LiveCZ.live, Flow.rows
 
     def setUp(self):
         Flow.setUp(self)
@@ -754,26 +761,82 @@ class BaseFlow(unittest.TestCase):
         self.prep()
         self.px["ABC"] = 2.25
         self.step("09:57")                                                         # 거래대금 $500k 넘은 첫 봉 (09:54~09:57, 옆으로)
-        self.assertEqual([p["v"] for p in self.cz.open], ["매집", "매집180", "매집넓게"])   # 기본 3시간은 거래량 기다림
-        q = self.q()                                                               # 12/18 오후~ 실전 = 매집 넓게 -> 그 버전 신호 1줄
-        self.assertEqual([(x["strategy"], x["variant"], x["entry"], x["surge"], x["plan"]["arm_within_min"]) for x in q],
-                         [("CZ", "매집넓게", "base", "prev", 180.0)])
-        f = self.cz.open[0]["feat"]
+        self.assertEqual([p["v"] for p in self.cz.open], ["넓게20"])                  # 기본 3시간은 거래량 기다림
+        self.assertEqual(self.q(), [])                                             # 12/23~ 실전 꺼짐 -> 실전 신호 없음
+        p = self.cz.open[0]
+        f = p["feat"]
         self.assertEqual((f["entry"], f["near"], f["Ta"], f["volx"]), ("base", 2.27, 330.0, 1.0))
+        self.assertEqual((p["exit"], p["TP"], p["SL"], p["need"], p["arm_by"]), ("tp", 2.71, 2.13, 2.71, at(T, "13:57", 7).isoformat()))
         self.assertIn("어제 $1.60→$3.00 급등 (31분) · 반값 $2.30 · 지지 330분 버팀 · 지지 +2.3% 에서 매집 매수", self.sent[-1])
-        self.assertEqual(self.cz.open[0].get("arm_by"), None)                     # 매집 = 시간 제한 없음 (기다림)
-        self.assertTrue(self.cz.open[1]["arm_by"])
+        self.assertIn("손절 $2.13 (-5.5%, 지지 $2.20 아래) · +20% $2.71 닿으면 바로 익절", self.sent[-1])
+        self.assertIn("4시간 버전: 뉴욕 13:57 까지 +20% 못 가면 정리", self.sent[-1])
+
+    def buy20(self):
+        self.L.check = False
+        self.prep()
+        self.px["ABC"] = 2.25
+        self.step("09:57")
+        (p,) = self.cz.open
+        return p
+
+    def test_wide20_takes_profit_at_20pct(self):
+        """+20% 전엔 안 팔고 (음봉 안 기다림 · '익절 감시' 없음), 닿으면 익절가에 바로 청산 (백테스트 exit_sim 'tp')"""
+        p = self.buy20()
+        self.cz.tick(at(T, "10:30"), WT, lambda tks, W: {"ABC": (2.60, "토스")}, force=True)
+        self.assertEqual((len(self.cz.open), p.get("armed")), (1, False))
+        self.cz.tick(at(T, "10:40"), WT, lambda tks, W: {"ABC": (2.72, "토스")}, force=True)
+        self.assertEqual(self.cz.open, [])
+        self.assertEqual([(r["v"], r["why"], r["X"]) for r in self.rows()], [("넓게20", "tp", round(2.71 * 0.998, 6))])
+
+    def test_wide20_bar_high_hits_tp(self):
+        """현재가 사이 1분봉 고가가 +20% 닿음 -> 익절가에 청산 (갭 위로 열려도 익절가, 백테스트와 같음)"""
+        p = self.buy20()
+        idx = pd.date_range(at(T, "09:58"), periods=3, freq="1min")
+        b = pd.DataFrame(dict(Open=[2.26, 2.40, 2.75], High=[2.30, 2.50, 2.80], Low=[2.24, 2.38, 2.70], Close=[2.28, 2.45, 2.78]), index=idx)
+        self.cz.bar_check(at(T, "10:01", 6), {"ABC": b.iloc[:2]})
+        self.assertEqual(len(self.cz.open), 1)
+        self.cz.bar_check(at(T, "10:01", 6), {"ABC": b})
+        self.assertEqual([(r["v"], r["why"], r["X"]) for r in self.rows()], [("넓게20", "tp", round(p["TP"] * 0.998, 6))])
+
+    def test_wide20_time_exit_after_4h(self):
+        self.buy20()
+        self.cz.tick(at(T, "13:50"), WT, lambda tks, W: {"ABC": (2.40, "토스")}, force=True)
+        self.assertEqual(len(self.cz.open), 1)
+        self.cz.tick(at(T, "13:58"), WT, lambda tks, W: {"ABC": (2.40, "토스")}, force=True)
+        self.assertEqual([(r["v"], r["why"], r["X"]) for r in self.rows()], [("넓게20", "time", round(2.40 * 0.998, 6))])
+
+    def test_wide20_skips_premarket_surge(self):
+        """어제 급등만: 오늘 프리장 급등 종목이면 매집 넓게 +20 은 안 삼"""
+        self.L.check = False
+        self.prep()
+        self.cz.mem["ABC"]["src"] = "pre"
+        self.px["ABC"] = 2.25
+        self.step("09:57")
+        self.assertEqual(self.cz.open, [])
+
+    def test_wide20_ignores_red_bar_exit(self):
+        """+20% 고정 익절 버전은 3분봉 음봉 청산 (bar_exit) 대상이 아님"""
+        p = self.buy20()
+        p["armed"], p["t_arm"] = True, at(T, "09:57", 7).isoformat()                # 억지로 '닿음' 상태여도
+        self.cz.bar_exit(at(T, "10:03", 6), {"ABC": self.cz.mem["ABC"]["post_d"]}, self.cz.mem["ABC"]["post_d"].index[-1],
+                         lambda tks, W: {"ABC": (2.20, "토스")}, WT)
+        self.assertEqual(len(self.cz.open) + len(self.rows()), 1)
 
     def test_describe(self):
         self.assertEqual(self.cz.exit_text(self.cz.variants[1]),
-                         "반값 아래 지지 30분 버팀 · 지지 +5% 안 양봉 매수 (거래량 안 기다림) · +10% 뒤 3분봉 첫 음봉 · 손절 지지 -3% (최대 -10%)"
-                         " · 시간 제한 없음 (마감까지 기다림)")
-        self.assertEqual(self.cz.exit_text(self.cz.variants[3]),
+                         "어제 급등만 · 반값 아래 지지 30분 버팀 매수 (거래량 안 기다림) · +20% 익절 · 손절 지지 -3% (최대 -10%)"
+                         " · 4시간 안에 +20% 못 가면 정리 · 새 매수 뉴욕 13:00 까지")
+        self.assertEqual(self.cz.exit_text(dict(MAEJIP, arm_within_min=180, base_near_pct=None, base_green=False)),
                          "반값 아래 지지 30분 버팀 매수 (거래량 안 기다림) · +10% 뒤 3분봉 첫 음봉 · 손절 지지 -3% (최대 -10%)"
-                         " · 3시간 안에 +10% 못 가면 정리")
+                         " · 3시간 안에 +10% 못 가면 정리")                       # 예전 매집 넓게 (+10 뒤 음봉) 문구 그대로
 
     def test_live_switched_to_base(self):
         """사용자가 실전도 매집으로 하라면 live.variant = 매집: 알림 문구 · 실전 신호 (entry base, near)"""
+        cfg = dict(CFG, cz=dict(CFG["cz"], variants=CFG["cz"]["variants"] + [MAEJIP]))   # 12/23~ 진짜 설정엔 매집 버전 없음 -> 넣어서
+        self.cz = VL.CZPaper(cfg, log=self.logs.append, state_file=self.f("st.json"), trades_file=self.f("tr.jsonl"),
+                             signals_file=self.f("sg.jsonl"), sender=self.sent.append, memory_file=self.f("mem.json"))
+        self.cz.start_day(T)
+        self.L.cz = self.cz
         self.L.cz_live = dict(CFG["cz"]["live"], enabled=True, variant="매집")       # 12/18~ 진짜 설정은 C자리 실전 꺼짐
         self.L.check = False
         self.prep()

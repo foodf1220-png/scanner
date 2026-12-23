@@ -518,8 +518,17 @@ class CZPaper(VWPaper):
         return (f"{'매수세 (봉 위쪽 마감)' if P.get('pa') == 'buy' else '양봉·직전 종가 이상'} · 거래량 {P['vol_mult']:g}배 · "
                 f"매집 {P['time_ratio_min']:g}배")
 
+    def arm_of(self, v):
+        """버전의 익절 기준 % (12/23 '매집 넓게 +20': 버전 arm_pct, 없으면 공통 +10)"""
+        return float((v or {}).get("arm_pct") or self.P["arm_pct"])
+
+    @staticmethod
+    def fixed_tp(v):
+        """12/23~ exit "tp" 버전: 익절가 닿으면 바로 청산 (음봉 안 기다림)"""
+        return (v or {}).get("exit") == "tp"
+
     def need_pct(self, v):
-        return float(v.get("arm_within_pct") or self.P["arm_pct"])
+        return float(v.get("arm_within_pct") or v.get("arm_pct") or self.P["arm_pct"])
 
     @staticmethod
     def v_end(v, W):
@@ -533,7 +542,9 @@ class CZPaper(VWPaper):
     def exit_text(self, v):
         P = self.P
         lim = float(v.get("arm_within_min") or 0)
-        return (f"{self.entry_text(self.pv(v))} · +{P['arm_pct']:g}% 뒤 3분봉 첫 음봉 · 손절 지지 -{P['sl_buffer_pct']:g}% (최대 -{P['max_risk_pct']:g}%)"
+        ex = f"+{self.arm_of(v):g}% 익절" if self.fixed_tp(v) else f"+{self.arm_of(v):g}% 뒤 3분봉 첫 음봉"
+        return (("어제 급등만 · " if v.get("prev_only") else "")
+                + f"{self.entry_text(self.pv(v))} · {ex} · 손절 지지 -{P['sl_buffer_pct']:g}% (최대 -{P['max_risk_pct']:g}%)"
                 + (f" · {lim / 60:g}시간 안에 +{self.need_pct(v):g}% 못 가면 정리" if lim
                    else " · 시간 제한 없음 (마감까지 기다림)" if v.get("entry") == "base" else "")
                 + (f" · 새 매수 뉴욕 {v['buy_end_et']} 까지" if v.get("buy_end_et") else ""))
@@ -612,6 +623,8 @@ class CZPaper(VWPaper):
         for v in self.variants:
             if self.entered(v["id"], tk) >= P["max_entries_per_ticker"] or t_end > self.v_end(v, W):
                 continue
+            if v.get("prev_only") and m.get("src") == "pre":                   # 12/23 '매집 넓게 +20': 어제 급등 종목만
+                continue
             why = CV.entry_check(z, k, B, t_end, W, cum, self.pv(v))
             if why is None:
                 n = int(P["vol_avg_bars"])
@@ -636,7 +649,7 @@ class CZPaper(VWPaper):
         f = dict(hits[0][1], price=px, nth=n, et=f"{pd.Timestamp(now).tz_convert(FC.ET_S):%H:%M:%S}")
         SL = round_near(CV.stop_of(E, f["L"], self.P))
         arm = round_near(E * (1 + self.P["arm_pct"] / 100))
-        bought, decide, lims = [], {}, set()
+        bought, decide, lims, exits = [], {}, set(), []
         for v, _ in hits:
             why = self.block(v, tk, now)
             if why:
@@ -647,10 +660,17 @@ class CZPaper(VWPaper):
                          need=round_near(E * (1 + self.need_pct(v) / 100))) if lim else {}
             if lim:
                 lims.add((lim, self.need_pct(v)))
-            self.open.append(dict(v=v["id"], name=v["name"], tk=tk, t_in=iso(now), px=px, E=E, TP=arm, SL=SL, nth=n, hold=0.0,
+            TP = round_near(E * (1 + self.arm_of(v) / 100))
+            if self.fixed_tp(v):
+                extra["exit"] = "tp"
+            self.open.append(dict(v=v["id"], name=v["name"], tk=tk, t_in=iso(now), px=px, E=E, TP=TP, SL=SL, nth=n, hold=0.0,
                                   live=False, src=src, feat=f, armed=False, **extra))
             decide[v["id"]] = "매수"
             bought.append(v)
+            line = (f"+{self.arm_of(v):g}% {money(TP)} 닿으면 바로 익절" if self.fixed_tp(v)
+                    else f"+{self.arm_of(v):g}% {money(TP)} 닿은 뒤 3분봉 첫 음봉에 청산")
+            if line not in [x for _, x in exits]:
+                exits.append((v["name"], line))
         self.signals.append(dict(tk=tk, t=iso(now), px=px, key=f"{tk}|{f['bar']}", bought=bool(bought)))
         self.append(self.signals_file, CZ_SIGNALS_FILE, dict(day=self.day, tk=tk, t=iso(now), **f, decide=decide))
         self.save()
@@ -660,9 +680,9 @@ class CZPaper(VWPaper):
         names = "·".join(v["name"] for v in bought)
         self.log(f"[{self.title}] {tk} 매수 {money(E)} ({src}) · {names} · {f}")
         self.send(f"🧪 {self.title} · {tk} 매수 {money(E)}" + (f" ({names})" if self.multi() else "") + "\n"
-                  f"손절 {money(SL)} ({(SL / E - 1) * 100:+.1f}%, 지지 {money(f['L'])} 아래) · +{self.P['arm_pct']:g}% "
-                  f"{money(arm)} 닿은 뒤 3분봉 첫 음봉에 청산\n"
-                  f"{'오늘 프리장' if f.get('pre') else '어제'} {money(f['S'])}→{money(f['H'])} 급등 ({f['Ts']:.0f}분) · 반값 {money(f['M'])} · "
+                  f"손절 {money(SL)} ({(SL / E - 1) * 100:+.1f}%, 지지 {money(f['L'])} 아래) · "
+                  + (exits[0][1] if len(exits) == 1 else " / ".join(f"{nm}: {x}" for nm, x in exits)) + "\n"
+                  + f"{'오늘 프리장' if f.get('pre') else '어제'} {money(f['S'])}→{money(f['H'])} 급등 ({f['Ts']:.0f}분) · 반값 {money(f['M'])} · "
                   + (f"지지 {f['Ta']:.0f}분 버팀 · 지지 +{f['near']:.1f}% 에서 매집 매수" if f.get("entry") == "base"
                      else f"매집 {f['Ta']:.0f}분 ({f['ratio']:.1f}배) · 거래량 {f['volx'] or 0:.1f}배")
                   + "".join(f"\n{lim / 60:g}시간 버전: 뉴욕 {pd.Timestamp(now).tz_convert(FC.ET_S) + pd.Timedelta(minutes=lim):%H:%M} 까지 "
@@ -687,6 +707,8 @@ class CZPaper(VWPaper):
             return px, "time"
         if px <= p["SL"]:
             return min(px, p["SL"]), "sl"
+        if p.get("exit") == "tp":                                           # 12/23 고정 익절: 닿으면 익절가에 청산 (백테스트 exit_sim 'tp')
+            return (p["TP"], "tp") if px >= p["TP"] else None
         if not p.get("armed") and px >= p["TP"]:
             self.arm(p, now, px)
         return None
@@ -716,6 +738,12 @@ class CZPaper(VWPaper):
                     self.log(f"[{self.title}] {p['tk']} 손절 - 뉴욕 {t:%H:%M} 1분봉 저가 {money(b['Low'])}")
                     break
                 self.reach(p, float(b["High"]))
+                if p.get("exit") == "tp":
+                    if b["High"] >= p["TP"]:
+                        done.append(self.close(p, slip(p["TP"]), "tp", now))                # 백테스트처럼 익절가 (갭 위로 열려도)
+                        self.log(f"[{self.title}] {p['tk']} {p['name']} 익절 - 뉴욕 {t:%H:%M} 1분봉 고가 {money(b['High'])}")
+                        break
+                    continue
                 if not p.get("armed") and b["High"] >= p["TP"]:
                     self.arm(p, t, float(b["High"]))
         self._report(done, now)
