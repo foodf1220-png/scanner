@@ -322,8 +322,8 @@ class BullFlagPaper(Base):
 
     def test_config(self):
         r = LIVE_CFG["research"]
-        self.assertEqual((r["enabled"], r["title"], r["brief"], r["price_ranges"], r["fee_pct"]), (False, "🚩 깃발 +5", True, [], 0.1))
-        # 12/12 사용자 '모의 매매 똑같은거 지우고': 실전이 다시 Bull Flag +5/-5 라 꺼둠 (다시 켜면 아래 설정 그대로)
+        self.assertEqual((r["enabled"], r["title"], r["brief"], r["price_ranges"], r["fee_pct"]), (True, "🚩 깃발 +5", True, [], 0.1))
+        # 12/12 '모의 매매 똑같은거 지우고' 로 꺼둠 -> 12/23 실전 중단 + '깃발도 모의로 넣어줘' 로 다시 켬 (설정 그대로)
         self.assertEqual([(v["id"], v["name"], v["tp_pct"], v["sl_pct"], v["filter"]) for v in r["variants"]],
                          [("기본", "기본", 5.0, 5.0, {})])
         self.assertEqual((LIVE_CFG["tp_pct"], LIVE_CFG["sl_pct"], LIVE_CFG["entry_mode"], LIVE_CFG["live_orders"]),
@@ -377,10 +377,10 @@ class BullFlagPaper(Base):
 
     def test_live_signals_only(self):
         """진입가 범위 밖 신호(BF_RESEARCH)는 안 생김: price_ranges [] -> bf_live 가 연구 전용 범위를 안 봄.
-        12/12~ 실제 설정은 꺼짐 (bf_live 가 모의 안 만듦) -> 켰을 때 모양만 확인"""
+        12/12~12/22 꺼짐 -> 12/23 '깃발도 모의로 넣어줘' 로 실제 설정에서 켜짐"""
         import bf_live as BL
-        self.assertIsNone(BL.BFLive(LIVE_CFG).research)
-        bot = BL.BFLive(dict(LIVE_CFG, research=dict(LIVE_CFG["research"], enabled=True)))
+        self.assertIsNone(BL.BFLive(dict(LIVE_CFG, research=dict(LIVE_CFG["research"], enabled=False))).research)
+        bot = BL.BFLive(LIVE_CFG)
         self.assertIsNotNone(bot.research)
         self.assertEqual(bot.rsch, [])
         self.assertEqual(bot.research.describe(), "기본 +5/-5")
