@@ -60,6 +60,7 @@ ACCEPT         = {x.strip() for x in os.environ.get("ACCEPT_STRATEGY", "BF").spl
 STRATEGY_NAME  = {"BF": "🚩 깃발", "FL": "FL", "VW": "😊 반등", "CZ": "🎯 C자리"}    # 이름 뒤 익절 % 는 strat_name
 CZ_ARM_PCT     = os.environ.get("CZ_ARM_PCT", "10")                 # C자리: +10% 닿은 뒤 3분봉 첫 음봉 (vw_live 가 판단)
 CZ_SL_BUFFER_PCT = os.environ.get("CZ_SL_BUFFER_PCT", "3")          # C자리 손절 = 지지 -3% (12/12 밤 -1 -> -3, 알림 문구용. 실제 값은 신호 plan)
+CZ_EXIT        = os.environ.get("CZ_EXIT", "red").strip().lower()   # 12/24~ tp = 매집 넓게 +20 고정 익절 (알림 문구용, 실제는 신호 plan)
 CZ_EXIT_MAX_AGE_SEC = 1800        # C자리 청산 요청은 30분 지난 것까지 처리 (봇 재시작 때 밀린 요청)
 NOTICE_MAX_AGE_SEC = 600          # 감시 알림은 10분 지난 건 안 보냄 (봇 재시작 때 밀린 알림)
 MONITOR_LOG    = os.environ.get("MONITOR_LOG", "/home/ubuntu/monitor.log")
@@ -263,8 +264,12 @@ def strategy_line():
         end = (os.environ.get(f"BUY_END_KST_{a}") or "").strip()
         parts.append(f"{strat_name(a)}{ex}" + (f" · 최대 {hold:g}분" if hold else "") + (f" · 새 매수 한국 {end} 까지" if end else ""))
     if "CZ" in ACCEPT:
-        parts.append(f"{strat_name('CZ')} · 손절 지지 -{float(CZ_SL_BUFFER_PCT):g}% (최대 -10%) · +{float(CZ_ARM_PCT):g}% 뒤 3분봉 첫 음봉"
-                     " (시간 정리는 신호마다)")                      # 12/16 매집 = 시간 제한 없음, 기본 3시간 = 3시간 (신호 카드에 표시)
+        if CZ_EXIT == "tp":                                         # 12/24~ 매집 넓게 +20: 고정 익절 (토스 조건주문)
+            parts.append(f"{strat_name('CZ')} · 어제 급등만 · 익절 +{float(CZ_ARM_PCT):g}% · 손절 지지 -{float(CZ_SL_BUFFER_PCT):g}% "
+                         "(최대 -10%) (시간 정리는 신호마다)")
+        else:
+            parts.append(f"{strat_name('CZ')} · 손절 지지 -{float(CZ_SL_BUFFER_PCT):g}% (최대 -10%) · +{float(CZ_ARM_PCT):g}% 뒤 3분봉 첫 음봉"
+                         " (시간 정리는 신호마다)")                  # 12/16 매집 = 시간 제한 없음, 기본 3시간 = 3시간 (신호 카드에 표시)
     return "\n".join("실전 " + p for p in parts)
 
 
@@ -290,8 +295,10 @@ def signal_text(s):
         why = (f"지지 {money(s['L'])} {float(s.get('Ta') or 0):.0f}분 버팀 · 지지 +{float(s.get('near') or 0):.1f}% 에서 매집 매수"
                if s.get("entry") == "base" else f"거래량 {s.get('volx') or 0:.1f}배")       # 12/16 C자리 매집 진입
         lines.append(f"{'오늘 프리장' if s.get('surge') == 'pre' else '어제'} +{s.get('chg_d') or 0:.0f}% 급등 → 반값 {money(s['M'])} 아래 매집 · {why}")
+        tp_line = (f"+{arm:g}% {money(px * (1 + arm / 100))} 닿으면 바로 익절" if p.get("exit") == "tp"      # 12/24~ 고정 익절
+                   else f"+{arm:g}% {money(px * (1 + arm / 100))} 닿고 3분봉 첫 음봉에 익절")
         lines.append(f"손절 약 {money(s['SL'])} ({(float(s['SL']) / px - 1) * 100:+.1f}%, 지지 {money(s['L'])} "
-                     f"-{float(p.get('sl_buffer_pct', CZ_SL_BUFFER_PCT)):g}%) · +{arm:g}% {money(px * (1 + arm / 100))} 닿고 3분봉 첫 음봉에 익절")
+                     f"-{float(p.get('sl_buffer_pct', CZ_SL_BUFFER_PCT)):g}%) · {tp_line}")
         if lim:
             lines.append(f"{lim / 60:g}시간 안에 +{float(p.get('need_pct') or arm):g}% 못 가면 정리")
     elif s.get("dist_sigma") is not None:                    # 😊 반등 (vw_live.py A)

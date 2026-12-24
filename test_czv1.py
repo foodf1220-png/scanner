@@ -282,7 +282,7 @@ class RealConfig(unittest.TestCase):
         self.assertEqual((w["name"], w["prev_only"], w["exit"], w["arm_pct"], w["base_hold_min"], w["base_green"]),
                          ("매집 넓게 +20", True, "tp", 20.0, 30, False))
         self.assertEqual(P["min_price"], 1.0)                                      # 12/12 밤 전체 가격 -> '1달러 이상으로 바꿔줘'
-        self.assertEqual(c["live"], {"enabled": False, "variant": "기본180", "strategy": "CZ", "name": "🎯 C자리 +10"})  # 12/23 '실전매매 중단' (버전은 실전 코드가 지원하는 기본180)
+        self.assertEqual(c["live"], {"enabled": True, "variant": "넓게20", "strategy": "CZ", "name": "🎯 C자리 +20"})  # 12/24 '그거 넣어서 실전매매 돌려보자'
         self.assertEqual(CV.pre_cfg(P), {"enabled": True, "live": False, "surge_min_pct": 30.0, "prefilter_pct": 3.0})  # 전날 급등만 실전
         self.assertIn(c["live"]["variant"], [v["id"] for v in c["variants"]])
 
@@ -762,7 +762,12 @@ class BaseFlow(unittest.TestCase):
         self.px["ABC"] = 2.25
         self.step("09:57")                                                         # 거래대금 $500k 넘은 첫 봉 (09:54~09:57, 옆으로)
         self.assertEqual([p["v"] for p in self.cz.open], ["넓게20"])                  # 기본 3시간은 거래량 기다림
-        self.assertEqual(self.q(), [])                                             # 12/23~ 실전 꺼짐 -> 실전 신호 없음
+        (r,) = self.q()                                                            # 12/24~ 실전 = 매집 넓게 +20 -> 같은 봉에 실전 신호
+        self.assertEqual((r["strategy"], r["tk"], r["px"], r["variant"], r["entry"], r["SL"]), ("CZ", "ABC", 2.25, "넓게20", "base", 2.13))
+        self.assertEqual(r["plan"], dict(kind="cz", L=2.2, sl_buffer_pct=3.0, max_risk_pct=10.0, arm_pct=20.0, arm_within_min=240.0,
+                                         need_pct=20.0, bar_min=3, exit="tp", tp_pct=20.0))  # monitor.py 가 체결가 +20% 익절 조건주문
+        x = self.live()["pos"]["ABC"]
+        self.assertEqual((x["tp"], x["arm"], x["need"], x["arm_by"]), (True, 2.7, 2.7, FC.iso(at(T, "13:57", 7))))
         p = self.cz.open[0]
         f = p["feat"]
         self.assertEqual((f["entry"], f["near"], f["Ta"], f["volx"]), ("base", 2.27, 330.0, 1.0))
@@ -804,6 +809,27 @@ class BaseFlow(unittest.TestCase):
         self.assertEqual(len(self.cz.open), 1)
         self.cz.tick(at(T, "13:58"), WT, lambda tks, W: {"ABC": (2.40, "토스")}, force=True)
         self.assertEqual([(r["v"], r["why"], r["X"]) for r in self.rows()], [("넓게20", "time", round(2.40 * 0.998, 6))])
+
+    def test_live20_no_red_bar_exit_after_20pct(self):
+        """실전 +20: +20% 닿아도 3분봉 음봉 청산 요청 안 함 (익절은 토스 조건주문), 시간 정리도 안 함"""
+        self.buy20()
+        b = m1(T, "09:58", [(2.30, 2.75, 2.28, 2.70, 1e4), (2.70, 2.71, 2.40, 2.42, 1e4), (2.42, 2.43, 2.30, 2.31, 1e4)])
+        self.L.cz_live_track(at(T, "10:01", 6), {"ABC": b}, {"ABC": CV.to_bars(b, 3)}, at(T, "09:57"))
+        x = self.L.cz_lv["ABC"]
+        self.assertEqual((x["reached"], x["armed"], x["done"], len(self.q())), (True, False, None, 1))
+        self.L.cz_live_track(at(T, "14:00", 6), {"ABC": b}, {"ABC": CV.to_bars(b, 3)}, at(T, "13:57"))
+        self.assertEqual(len(self.q()), 1)
+
+    def test_live20_time_exit_after_4h(self):
+        """진입 09:57:07 -> 13:57:07 까지 +20% (2.70) 못 닿음 -> CZ_EXIT cz_time (+10% 은 넘었어도)"""
+        self.buy20()
+        b = m1(T, "09:58", [(2.30, 2.60, 2.28, 2.55, 1e4)])
+        self.L.cz_live_track(at(T, "13:54", 6), {"ABC": b}, {}, at(T, "13:51"))
+        self.assertEqual(len(self.q()), 1)
+        self.L.cz_live_track(at(T, "13:57", 8), {"ABC": b}, {}, at(T, "13:54"))
+        r = self.q()[-1]
+        self.assertEqual((r["strategy"], r["tk"], r["kind"], r["why"]), ("CZ_EXIT", "ABC", "cz_time", "4시간 안에 +20% 못 감"))
+        self.assertEqual(self.live()["pos"]["ABC"]["done"], "cz_time")
 
     def test_wide20_skips_premarket_surge(self):
         """어제 급등만: 오늘 프리장 급등 종목이면 매집 넓게 +20 은 안 삼"""

@@ -1043,20 +1043,23 @@ class VWLive:
             self.log(f"🔴 [실전 C자리] {tk} 프리장 급등 신호 - 실전 꺼짐 (cz.pre.live), 모의만")
             return None
         lim = float(v.get("arm_within_min") or 0)
-        need = float(v.get("arm_within_pct") or P["arm_pct"])
+        arm, need, tp = self.cz.arm_of(v), self.cz.need_pct(v), self.cz.fixed_tp(v)     # 12/24~ 버전별 (+20 고정 익절)
         SL = round_near(CV.stop_of(px, f["L"], P))
+        plan = dict(kind="cz", L=f["L"], sl_buffer_pct=P["sl_buffer_pct"], max_risk_pct=P["max_risk_pct"],
+                    arm_pct=arm, arm_within_min=lim, need_pct=need, bar_min=P["bar_min"])
+        if tp:                                                          # monitor.py 가 체결가 +20% 익절 조건주문
+            plan.update(exit="tp", tp_pct=arm)
         rec = dict(strategy=L.get("strategy", "CZ"), tk=tk, px=round(px, 6), px_src=src, title=L.get("name") or self.cz.title,
                    t_detect=iso(now), bar=f["bar"], key=f"{tk}|{f['bar']}", L=f["L"], SL=SL, M=f["M"], S=f["S"], H=f["H"],
                    chg_d=f["chg_d"], surge="pre" if f.get("pre") else "prev", volx=f["volx"], ratio=f["ratio"], Ta=f["Ta"], variant=v["id"],
-                   entry=f.get("entry") or "vol", near=f.get("near"),
-                   plan=dict(kind="cz", L=f["L"], sl_buffer_pct=P["sl_buffer_pct"], max_risk_pct=P["max_risk_pct"],
-                             arm_pct=P["arm_pct"], arm_within_min=lim, need_pct=need, bar_min=P["bar_min"]), block=None)
-        self.cz_lv[tk] = dict(t_in=iso(now), px=px, arm=round_near(px * (1 + P["arm_pct"] / 100)),
+                   entry=f.get("entry") or "vol", near=f.get("near"), plan=plan, block=None)
+        self.cz_lv[tk] = dict(t_in=iso(now), px=px, arm=round_near(px * (1 + arm / 100)), tp=tp,
                               need=round_near(px * (1 + need / 100)), lim=lim, need_pct=need,
                               arm_by=iso(now + pd.Timedelta(minutes=lim)) if lim else None,
                               reached=False, armed=False, t_arm=None, done=None)
-        self.log(f"🔴 [실전 C자리] {tk} 신호 → 봇 ({src} {money(px)}, {v['name']}, 손절 {money(SL)} · +{P['arm_pct']:g}% "
-                 f"{money(self.cz_lv[tk]['arm'])} 뒤 3분봉 음봉" + (f" · {lim / 60:g}시간" if lim else "") + ")")
+        how = "익절 (토스 조건주문)" if tp else "뒤 3분봉 음봉"
+        self.log(f"🔴 [실전 C자리] {tk} 신호 → 봇 ({src} {money(px)}, {v['name']}, 손절 {money(SL)} · +{arm:g}% "
+                 f"{money(self.cz_lv[tk]['arm'])} {how}" + (f" · {lim / 60:g}시간" if lim else "") + ")")
         self.queue_write(rec)
         self.cz_live_save()
         return rec
@@ -1083,7 +1086,7 @@ class VWLive:
                         break
                     if not x["reached"] and b["High"] >= x["need"]:
                         x["reached"], changed = True, True
-                    if not x["armed"] and b["High"] >= x["arm"]:
+                    if not x.get("tp") and not x["armed"] and b["High"] >= x["arm"]:    # 고정 익절은 음봉 청산 없음
                         x["armed"], x["t_arm"], changed = True, iso(t), True
                         self.log(f"🔴 [실전 C자리] {tk} +{P['arm_pct']:g}% 닿음 (뉴욕 {t:%H:%M} 고가 {money(b['High'])}) - 3분봉 첫 음봉에 청산 요청")
             if x.get("arm_by") and not x["reached"] and now >= pd.Timestamp(x["arm_by"]):
@@ -1091,7 +1094,7 @@ class VWLive:
                 changed = True
                 continue
             b = bars3.get(tk)
-            if not x["armed"] or b is None or t_bar not in b.index or t_bar < pd.Timestamp(x["t_arm"]).tz_convert(FC.ET_S).floor(bm):
+            if x.get("tp") or not x["armed"] or b is None or t_bar not in b.index or t_bar < pd.Timestamp(x["t_arm"]).tz_convert(FC.ET_S).floor(bm):
                 continue
             B = CV.arrays(b[b.index <= t_bar])
             if CV.reversal(P["exit"], len(B["t"]) - 1, B, CV.ema_of(B["c"], int(P["ema_len"]))):

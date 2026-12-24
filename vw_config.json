@@ -1,5 +1,6 @@
 {
   "_설명": {
+    "2026-12-24 실전 = 🎯 C자리 매집 넓게 +20 하나만": "사용자 (국내 눌림목 백테스트 뒤 '너가 스캘핑하면 어떤걸 쓸껀데' -> 매집 넓게 +20 추천 -> '그거 넣어서 실전매매 돌려보자'). cz.live enabled true · variant 넓게20 (모의와 같은 버전: 어제 +30% 급등만 · 반값 아래 지지 30분 버팀 · 뉴욕 13:00 까지 매수 · 손절 지지 -3% 최대 -10% · +20% 익절 = monitor.py 가 체결가 +20% 토스 익절 조건주문 (plan.tp_pct) · 4시간 안에 +20% 못 가면 vw_live 가 CZ_EXIT 정리 · 음봉 청산 없음). 서버 bot.env ACCEPT_STRATEGY=CZ · LIVE_ORDERS=true · 4종목 x 24% + 현금 4% (4x25% 가 2x50% 보다 MDD 절반) · CZ_ARM_PCT=20 · CZ_EXIT=tp · 계좌 -5% 정지 그대로. 🚩 깃발 · 😊 반등은 모의만 (bf live_orders false · live.enabled false). 되돌리기: cz.live.enabled false + bot.env ACCEPT_STRATEGY 비움 · LIVE_ORDERS=false",
     "2026-12-23 실전 중단 + 모의 매집 넓게 +20": "사용자 '실전매매 승률이 안좋아서 실전매매 중단' -> cz.live.enabled false (서버 bot.service 정지·비활성, bot.env ACCEPT_STRATEGY 비움 · LIVE_ORDERS=false). live.variant 는 실전 코드가 지원하는 기본180 으로 (매집넓게 버전 지움). 사용자 '모의에 추가해서 지켜보자 겹치는거 지우고' -> 모의 C자리 = 기본 3시간 + 🆕 매집 넓게 +20 (12/23 모든 매매법 비교 백테스트로 만든 것: 어제 +30% 급등만 · 반값 아래 지지 30분 버팀 · 뉴욕 13:00 까지 매수 · +20% 닿으면 바로 익절 · 손절 지지 -3% (최대 -10%) · 4시간 안에 +20% 못 가면 정리 · 15:30 정리. 3분봉 11/13~12/22 41건 54% +3.33%/거래, 2x50% +54.2% MDD -14.2 / 5분봉 10/15~12/22 57건 +2.01%, +34.6% MDD -27.5). 같은 매집 진입이라 겹치는 매집 · 매집 3시간 · 매집 넓게 (+10 뒤 음봉) 는 지움",
     "2026-12-18 오후 다시": "사용자 '모의에 있던 C자리를 실전에 넣어달라는 거였음' + '깃발 ~05시'. 실전 = 🚩 깃발 + 🎯 C자리 매집 넓게 (모의 3일 중 유일하게 플러스: 7건 57% +2.98%/거래 - PPCB +9.8 ATPC +15.7 KYNB +10.7 MRNA +10.2 / NXL -10.7 BYND -6.8 AMIX -8.1. 기본 3시간 6건 0승 -9.96%, 매집·매집 3시간 2건 0승). 모의와 똑같이: cz.live.variant 매집넓게 (반값 아래 지지 30분 버팀 · 아무 봉 · 지지 거리 제한 없음 · +10% 뒤 3분봉 첫 음봉 · 3시간 안에 +10% 못 가면 정리 · 손절 지지 -3% 최대 -10%). 프리장 급등 종목은 실전 꺼둠 (pre.live false 그대로 - 백테스트 11/13~12/17 매집 넓게 어제 급등 34건 +1.29%/거래 vs 프리장 급등 35건 -1.67%, 모의 3일도 프리장 3건 합 -8.6 / 어제 급등 4건 +29.4). 계좌 2종목 x 50%: 깃발~05 + 매집 넓게 어제만 +14.9% MDD -23.9% (0.3% 나쁜 체결 +5.7%), 프리장까지 넣으면 -2.7%. 반등 live.enabled false (다시 모의만 - 백테스트 반등 혼자 -16%). bot.env ACCEPT_STRATEGY=BF,CZ · 2종목 x 50%",
     "2026-12-18 실전 개편": "사용자 'C자리는 모의로 · 모의 반등을 실전으로 · 최대 2종목 50대50 · 미국 장 동안 쭉 자동매매'. live.enabled true (😊 반등 +4: +4/-6/60분 · σ 2% 이상 · 새 매수 한국 22:30(개장)~05:00 · 05:30 정리) -> 서버 bot.env ACCEPT_STRATEGY=BF,VW · 전략별 TP_PCT_VW=4 SL_PCT_VW=6 MAX_HOLD_MIN_VW=60 (monitor·bot senv). cz.live.enabled false = C자리 모의만 (4버전 그대로, 🔴 감시 알림도 안 감). 모의 😊 반등 +4 는 실전과 비교용 (이상적 체결) 으로 그대로",
@@ -125,6 +126,6 @@
       {"id": "기본180", "name": "기본 3시간", "pa": "stop", "arm_within_min": 180, "buy_end_et": "13:00", "tp_pct": 10.0, "sl_pct": 10.0, "hold_min": 0},
       {"id": "넓게20", "name": "매집 넓게 +20", "entry": "base", "base_hold_min": 30, "base_near_pct": null, "base_green": false, "prev_only": true, "exit": "tp", "arm_pct": 20.0, "arm_within_min": 240, "buy_end_et": "13:00", "tp_pct": 20.0, "sl_pct": 10.0, "hold_min": 0}
     ],
-    "live": {"enabled": false, "variant": "기본180", "strategy": "CZ", "name": "🎯 C자리 +10"}
+    "live": {"enabled": true, "variant": "넓게20", "strategy": "CZ", "name": "🎯 C자리 +20"}
   }
 }

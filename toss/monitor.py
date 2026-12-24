@@ -205,12 +205,16 @@ def cz_plan(pos):
 
 
 def levels_for(pos, E):
-    """(손절, 익절) - C자리는 (max(지지 L -1%, 체결가 -10%), None) = 익절 조건주문 없음 (청산은 CZ_EXIT). 그 밖은 exit_levels"""
+    """(손절, 익절) - C자리는 (max(지지 L -3%, 체결가 -10%), None) = 익절 조건주문 없음 (청산은 CZ_EXIT). 그 밖은 exit_levels
+    12/24~ C자리 매집 넓게 +20 (plan.tp_pct): 익절 = 체결가 +20% 토스 조건주문 (시장가 매도), 4시간 정리는 CZ_EXIT"""
     p = cz_plan(pos)
     if not p:
         return exit_levels(E, pos.get("signal_low"), *pct_for(pos))
     SL = round_near(max(float(p["L"]) * (1 - float(p.get("sl_buffer_pct", 3)) / 100), E * (1 - float(p.get("max_risk_pct", 10)) / 100)))
-    return (SL, None) if SL < E else None
+    TP = round_near(E * (1 + float(p["tp_pct"]) / 100)) if p.get("tp_pct") else None
+    if TP is not None and not TP > E:
+        return None
+    return (SL, TP) if SL < E else None
 
 
 def breakeven_price(E):
@@ -657,8 +661,11 @@ def fill_text(symbol, E, qty, ordered, first_qty, lv, filled_at, cz=None, src=No
     flat = flatten_time(datetime.now(ET))
     if cz:
         lim, arm = float(cz.get("arm_within_min") or 0), float(cz.get("arm_pct") or 10)
-        lines.append(" · ".join(([f"손절 ${fmt_px(lv[0])} ({pct1(E, lv[0])})"] if lv else [])
-                                + [f"+{arm:g}% ${fmt_px(round_near(E * (1 + arm / 100)))} 닿고 3분봉 첫 음봉에 익절"]))
+        if cz.get("tp_pct") and lv and lv[1] is not None:              # 12/24~ +20% 고정 익절 (토스 조건주문)
+            lines.append(f"익절 ${fmt_px(lv[1])} ({pct1(E, lv[1])}) · 손절 ${fmt_px(lv[0])} ({pct1(E, lv[0])})")
+        else:
+            lines.append(" · ".join(([f"손절 ${fmt_px(lv[0])} ({pct1(E, lv[0])})"] if lv else [])
+                                    + [f"+{arm:g}% ${fmt_px(round_near(E * (1 + arm / 100)))} 닿고 3분봉 첫 음봉에 익절"]))
         ex = []
         if lim:
             dead = datetime.fromisoformat(filled_at) + timedelta(minutes=lim)
@@ -674,17 +681,17 @@ def fill_text(symbol, E, qty, ordered, first_qty, lv, filled_at, cz=None, src=No
     return "\n".join(lines + [" · ".join(ex)])
 
 
-def exit_label(kind, why="", hold=None):
+def exit_label(kind, why="", hold=None, need=None):
     return {"tp": "익절", "sl": "손절", "be": "본전 손절", "time": f"시간 청산 ({MAX_HOLD_MIN if hold is None else hold:g}분)",
             "acct": f"계좌 -{ACCOUNT_STOP_PCT:g}% 청산", "flat": why or "전량 청산",
-            "cz_red": "3분봉 음봉 청산", "cz_time": "시간 정리 (+10% 못 감)"}.get(kind, "청산")
+            "cz_red": "3분봉 음봉 청산", "cz_time": f"시간 정리 (+{float(need or 10):g}% 못 감)"}.get(kind, "청산")
 
 
 def exit_report(symbol, pos, px, kind, how):
     """청산 결과 알림 - 첫 줄에 결과(🟢 수익 / 🔴 손실, 사유, 수익률, 금액), 아래에 매수→매도 · 보유 시간 · 오늘 실현 손익"""
     E, q = float(pos.get("buy_price") or 0), float(pos.get("quantity") or 0)
     d = add_realized(symbol, pos, px)
-    label = exit_label(kind, pos.get("close_reason") or "", hold_for(pos))
+    label = exit_label(kind, pos.get("close_reason") or "", hold_for(pos), (cz_plan(pos) or {}).get("need_pct"))
     held = ""
     if pos.get("filled_at"):
         held = f" · {(datetime.now(timezone.utc) - datetime.fromisoformat(pos['filled_at'])).total_seconds() / 60:.0f}분"

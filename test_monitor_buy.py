@@ -516,6 +516,131 @@ class CZLive(unittest.TestCase):
         self.assertTrue(self.sent[-1].startswith("🔴 <b>손절</b> · 🎯 C자리 · <b>CODX</b> <b>-10.2%</b>"), self.sent[-1])
 
 
+CZ20_ENV = dict(CZ_ENV, ACCEPT_STRATEGY="CZ", POSITION_PCT="24", CASH_RESERVE_PCT="4", CZ_ARM_PCT="20", CZ_EXIT="tp")   # 12/24 서버 bot.env
+CZ20_PLAN = dict(CZ_PLAN, arm_pct=20.0, arm_within_min=240.0, need_pct=20.0, exit="tp", tp_pct=20.0)
+
+
+class CZ20Live(CZLive):
+    """12/24 사용자 '그거 넣어서 실전매매 돌려보자' = 🎯 C자리 매집 넓게 +20 하나만 (4종목 x 24% + 현금 4%). 손절 조건주문 +
+    체결가 +20% 익절 조건주문 (plan.tp_pct), 4시간 정리는 vw_live CZ_EXIT. 음봉 청산 없음"""
+
+    def setUp(self):
+        self._env20 = {k: os.environ.get(k) for k in CZ20_ENV}
+        os.environ.update(CZ20_ENV)
+        CZLive.setUp(self)
+        os.environ.update(CZ20_ENV)
+        import bot
+        import monitor
+        self.B, self.M = importlib.reload(bot), importlib.reload(monitor)
+        self.M.DAY_FILE = os.path.join(TMP, "day.json")
+        self.M.is_market_open = lambda now=None: True
+        self.M.is_flatten_time = lambda now=None: False
+        self.B.edit_message = lambda chat, mid, text, buttons=None: self.edits.append((text, buttons))
+        self.B.send_message = lambda chat, text, buttons=None: self.sent.append(text) or 7
+        self.B.run_monitor_now = lambda: self.runs.append(1)
+        self.M.send_message = lambda chat, text: self.sent.append(text)
+
+    def tearDown(self):
+        CZLive.tearDown(self)
+        for k, v in self._env20.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def sig(self, age_sec=5, **kw):
+        return CZLive.sig(self, age_sec, **dict(dict(variant="넓게20", plan=CZ20_PLAN, entry="base", near=2.27, volx=1.0, Ta=330.0), **kw))
+
+    def test_names(self):
+        self.assertEqual(self.B.strat_name("CZ"), "🎯 C자리 +20")
+        self.assertEqual(self.B.strategy_line(), "실전 🎯 C자리 +20 · 어제 급등만 · 익절 +20% · 손절 지지 -3% (최대 -10%) (시간 정리는 신호마다)")
+        self.assertEqual(self.B.signal_text(self.sig()).split("\n")[1:],
+                         ["어제 +41% 급등 → 반값 $2.50 아래 매집 · 지지 $2.20 330분 버팀 · 지지 +2.3% 에서 매집 매수",
+                          "손절 약 $2.21 (-9.8%, 지지 $2.20 -3%) · +20% $2.94 닿으면 바로 익절",
+                          "4시간 안에 +20% 못 가면 정리"])
+
+    def test_auto_approve_24pct_and_plan(self):
+        urllib.request.urlopen = FakeToss(5000.0, 2.45).urlopen
+        store.save_positions({"AAA": {"status": "OPEN", "budget": 1000, "source": "CZ"}})
+        self.B.auto_approve({"signals": {"1": self.sig()}}, "1", 99)
+        p = store.load_positions()["CODX"]
+        self.assertEqual((p["status"], p["source"], p["plan"], p["budget"]), ("APPROVED", "CZ", CZ20_PLAN, round(6000 * 0.24, 2)))
+        self.assertIn("2/4종목", self.edits[-1][0])
+
+    def test_levels_from_actual_fill(self):
+        M = self.M
+        self.assertEqual(M.levels_for({"plan": CZ20_PLAN}, 2.46), (2.21, 2.95))   # 손절 max(2.134, 2.214) · 익절 2.46 x 1.2 = 2.952
+        self.assertEqual(M.levels_for({"plan": CZ20_PLAN}, 2.30), (2.13, 2.76))
+        self.assertIsNone(M.levels_for({"plan": CZ20_PLAN}, 2.12))
+        self.assertEqual(M.levels_for({"plan": CZ_PLAN}, 2.46), (2.21, None))     # 예전 +10 뒤 음봉 버전은 그대로
+
+    def test_fill_message(self):
+        M = self.M
+        now = M.datetime.now(M.ET)
+        M.flatten_time = lambda n: now + M.timedelta(minutes=400)
+        urllib.request.urlopen = Held(400, 2.46).urlopen
+        store.save_positions({"CODX": {"status": "PENDING", "chat_id": "1", "account_seq": "ACC", "order_qty": 400, "first_qty": 400,
+                                       "base_qty": 0, "base_avg": 0, "ordered_at": M.now_iso(), "source": "CZ", "plan": CZ20_PLAN}})
+        M.manage_open = lambda *a, **k: None
+        M.handle_pending(M.toss_get_token(), "CODX", store.load_positions()["CODX"])
+        p = store.load_positions()["CODX"]
+        self.assertEqual((p["status"], p["SL"], p["TP"]), ("OPEN", 2.21, 2.95))
+        dead = M.datetime.fromisoformat(p["filled_at"]) + M.timedelta(minutes=240)
+        flat = now + M.timedelta(minutes=400)
+        self.assertEqual(self.sent[-1], "✅ 🎯 C자리 · <b>CODX</b> 매수 체결 $2.46 × 400주 ($984.00)\n"
+                                        "익절 $2.95 (+19.9%) · 손절 $2.21 (-10.2%)\n"
+                                        f"{dead.astimezone(M.KST):%H:%M} 까지 +20% 못 가면 정리 · 늦어도 {flat.astimezone(M.KST):%H:%M} 전량 청산")
+
+    def test_only_stop_conditional(self):
+        """+20 버전은 손절 + 익절 조건주문 둘 다 (예전 버전 시험 대신)"""
+        T = CZToss(400, 2.60)
+        urllib.request.urlopen = T.urlopen
+        M = self.M
+        M.manage_open(M.toss_get_token(), "CODX", self.open_pos(plan=CZ20_PLAN, TP=2.95))
+        self.assertEqual(sorted(T.conds.values()), [("SELL", "2.21", "400"), ("SELL", "2.95", "400")])
+        p = store.load_positions()["CODX"]
+        self.assertEqual((sorted([p["sl_id"], p["tp_id"]]), p["status"]), (["C1", "C2"], "OPEN"))
+        M.manage_open(M.toss_get_token(), "CODX", p)
+        self.assertEqual((len(T.conds), self.sent), (2, []))
+
+    def test_tp_hit_resolves_as_tp(self):
+        T = CZToss(0, 2.95)                                                       # 토스 익절 조건주문 실행 -> 보유 0
+        urllib.request.urlopen = T.urlopen
+        T.conds["C1"] = ("SELL", "2.21", "400")
+        M = self.M
+        M.save_day(dict(date=f"{M.datetime.now(M.ET):%Y-%m-%d}", start_eq=5000.0, realized=0.0))
+        M.manage_open(M.toss_get_token(), "CODX", self.open_pos(plan=CZ20_PLAN, TP=2.95, sl_id="C1", tp_id="C9"))
+        self.assertEqual((store.load_positions(), T.cancelled), ({}, ["C1"]))
+        self.assertTrue(self.sent[-1].startswith("🟢 <b>익절</b> · 🎯 C자리 · <b>CODX</b> <b>+19.9%</b> (+$196.00)"), self.sent[-1])
+
+    def test_time_close_label(self):
+        self.assertEqual(self.M.exit_label("cz_time", need=20.0), "시간 정리 (+20% 못 감)")
+        self.assertEqual(self.M.exit_label("cz_time"), "시간 정리 (+10% 못 감)")
+
+    def test_close_request_sells_and_reports(self):
+        T = CZToss(400, 2.40)
+        urllib.request.urlopen = T.urlopen
+        M = self.M
+        M.save_day(dict(date=f"{M.datetime.now(M.ET):%Y-%m-%d}", start_eq=5000.0, realized=0.0))
+        T.conds.update(C1=("SELL", "2.21", "400"), C2=("SELL", "2.95", "400"))
+        pos = self.open_pos(plan=CZ20_PLAN, TP=2.95, sl_id="C1", tp_id="C2", close_req="cz_time", close_req_why="4시간 안에 +20% 못 감")
+        M.manage_open(M.toss_get_token(), "CODX", pos)
+        p = store.load_positions()["CODX"]
+        self.assertEqual((T.sells, sorted(T.cancelled), p["status"], p["close_kind"]), ([400], ["C1", "C2"], "CLOSING", "cz_time"))
+        T.qty = 0
+        M.handle_closing(M.toss_get_token(), "CODX", p)
+        self.assertTrue(self.sent[-1].startswith("🔴 <b>시간 정리 (+20% 못 감)</b> · 🎯 C자리 · <b>CODX</b> <b>-2.4%</b>"), self.sent[-1])
+
+    def test_notice_relayed_for_live_strategies_only(self):
+        """실전 = C자리만 -> 깃발·반등 감시 알림은 안 보냄"""
+        t = self.sig()["t_detect"]
+        for src in ("CZ", "BF", "VW"):
+            self.B.on_signal({"signals": {}}, dict(strategy="NOTICE", src=src, kind="zone", tk="ABC", t_detect=t, text=f"⏳ {src}"))
+        self.assertEqual(self.sent, ["⏳ CZ"])
+
+    test_auto_approve_25pct_and_plan = None                                        # 위 24% 시험으로 대신
+
+
 TWO_ENV = dict(EXIT_MODE="pct", TP_PCT="5", SL_PCT="5", MAX_HOLD_MIN="0", TP_PCT_VW="4", SL_PCT_VW="6", MAX_HOLD_MIN_VW="60",
                FEE_PCT="0", BE_TRIGGER_PCT="1000", ACCEPT_STRATEGY="BF,VW", MAX_POSITIONS="2", POSITION_PCT="50",
                CASH_RESERVE_PCT="0", FORCE_EXIT_KST="05:30", ACCOUNT_STOP_PCT="5", BUY_END_KST_BF="01:00")   # 12/18 서버 bot.env
